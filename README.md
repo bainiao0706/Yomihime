@@ -1,7 +1,6 @@
 <div align="center">
 
-<!-- 图标：把定稿的「読」大字图标放进 docs/images/icon.png 后取消下面一行的注释 -->
-<!-- <img src="docs/images/icon.png" width="128" alt="Yomihime icon"> -->
+<img src="docs/images/icon.png" width="128" alt="Yomihime icon">
 
 # Yomihime
 
@@ -33,20 +32,17 @@ Yomihime 解决桌面端看漫画的三个痛点：
 
 ## 截图
 
-<!-- 截图放进 docs/images/ 后取消注释，命名见文末说明 -->
-<!--
 | 书架 | 漫画详情 |
 | --- | --- |
 | ![书架](docs/images/library.png) | ![详情](docs/images/detail.png) |
 
-| 双页对开阅读 | 条漫连续滚动 |
+| 双页对开阅读 | 单页阅读 |
 | --- | --- |
-| ![双页](docs/images/reader-double.png) | ![条漫](docs/images/reader-webtoon.png) |
+| ![双页](docs/images/reader-double.jpg) | ![单页](docs/images/reader-single.png) |
 
-| 全局搜索 | 设置中心 |
+| 全局搜索 | 外观设置 |
 | --- | --- |
 | ![搜索](docs/images/search.png) | ![设置](docs/images/settings.png) |
--->
 
 ## 核心功能
 
