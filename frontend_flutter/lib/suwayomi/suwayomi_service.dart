@@ -4,7 +4,9 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
 import 'package:pica_comic/foundation/log.dart';
+import 'package:pica_comic/network/http_client.dart';
 import 'package:pica_comic/suwayomi/suwayomi_client.dart';
 import 'package:pica_comic/suwayomi/suwayomi_models.dart';
 import 'package:pica_comic/suwayomi/suwayomi_process.dart';
@@ -23,6 +25,30 @@ class SuwayomiService extends ChangeNotifier {
   String username = '';
   String password = '';
   String jarPath = SuwayomiProcessManager.defaultJarPath;
+  String customAppDataDir = '';
+
+  String get defaultAppDataDir => p.dirname(
+        SuwayomiProcessManager.defaultRootDir
+            .replaceAll('\\', Platform.pathSeparator),
+      );
+
+  String get effectiveAppDataDir =>
+      customAppDataDir.isEmpty ? defaultAppDataDir : customAppDataDir;
+
+  String get effectiveServerRootDir => p.join(effectiveAppDataDir, 'Suwayomi');
+  String get autoBackupsDir => p.join(effectiveAppDataDir, 'backups');
+
+  Future<void> setCustomAppDataDir(String path) async {
+    final trimmed = path.trim();
+    final normalized = trimmed.isEmpty ? '' : p.normalize(trimmed);
+    final value = p.equals(normalized, defaultAppDataDir) ? '' : normalized;
+    final prefs = await SharedPreferences.getInstance();
+    if (!await prefs.setString('suwayomi_app_data_dir', value)) {
+      throw StateError('无法保存数据目录');
+    }
+    customAppDataDir = value;
+    notifyListeners();
+  }
 
   late SuwayomiClient client = SuwayomiClient(baseUrl: serverUrl);
   SuwayomiServerInfo status = SuwayomiServerInfo.disconnected;
@@ -213,11 +239,7 @@ class SuwayomiService extends ChangeNotifier {
     if (backendDownloadsPath.trim().isNotEmpty) {
       return backendDownloadsPath.trim();
     }
-    final localAppData = Platform.environment['LOCALAPPDATA'];
-    if (localAppData != null && localAppData.isNotEmpty) {
-      return '$localAppData\\Yomihime\\Suwayomi\\downloads';
-    }
-    return '';
+    return p.join(effectiveServerRootDir, 'downloads');
   }
 
   SuwayomiDownloadItem? downloadItemForChapter(int chapterId) {
@@ -250,6 +272,7 @@ class SuwayomiService extends ChangeNotifier {
     username = prefs.getString('suwayomi_username') ?? '';
     password = _decodeLocalSecret(prefs.getString('suwayomi_password') ?? '');
     jarPath = prefs.getString('suwayomi_jar_path') ?? jarPath;
+    customAppDataDir = prefs.getString('suwayomi_app_data_dir')?.trim() ?? '';
     panoramaCover =
         prefs.getBool('suwayomi_panorama_cover') ?? true;
     expandSearchFiltersDefault =
@@ -600,7 +623,16 @@ class SuwayomiService extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('suwayomi_jar_path', jarPath);
     try {
-      await processManager.start(jarPath: jarPath, port: _serverPort());
+      String? httpProxy;
+      try {
+        httpProxy = await getProxy();
+      } catch (_) {}
+      await processManager.start(
+        jarPath: jarPath,
+        rootDir: effectiveServerRootDir,
+        port: _serverPort(),
+        httpProxy: httpProxy,
+      );
       managedNotice = '已启动，正在等待 Suwayomi-Server 就绪…';
       notifyListeners();
       for (var i = 0; i < 25; i++) {
@@ -1001,6 +1033,26 @@ class SuwayomiService extends ChangeNotifier {
     }
   }
 
+  String _formatRepoError(Object error) {
+    final raw = error.toString();
+    final lower = raw.toLowerCase();
+    if (lower.contains('sslhandshakeexception') ||
+        lower.contains('remote host terminated the handshake') ||
+        lower.contains('ssl peer shut down')) {
+      return '无法建立安全连接，请确认系统代理已开启并重启本地后端后重试';
+    }
+    if (lower.contains('http error 404') || lower.contains('status 404')) {
+      return '仓库地址返回 404，请确认填写的是有效的 repo.json 或 index.min.json 地址';
+    }
+    if (lower.contains('unknownhostexception')) {
+      return '域名解析失败，请检查网络连接或代理设置';
+    }
+    if (lower.contains('timeout') || lower.contains('timed out')) {
+      return '连接仓库超时，请检查网络或代理设置';
+    }
+    return raw;
+  }
+
   Future<String> addRepoAndFetch(String url) async {
     final trimmed = url.trim();
     if (trimmed.isEmpty) return '请输入仓库地址';
@@ -1012,12 +1064,13 @@ class SuwayomiService extends ChangeNotifier {
       stores = await client.getExtensionStores();
       sources = await client.getSources();
       if (storeErrors.isNotEmpty) {
-        return '已拉取 ${extensions.length} 个扩展，但有 ${storeErrors.length} 个仓库报错';
+        final firstErr = _formatRepoError(storeErrors.first.message);
+        return '已拉取 ${extensions.length} 个扩展，但有 ${storeErrors.length} 个仓库报错：$firstErr';
       }
       return '仓库已添加并拉取完成：共 ${extensions.length} 个扩展';
     } catch (e) {
       lastError = e.toString();
-      return '添加/拉取失败：$e';
+      return '添加/拉取失败：${_formatRepoError(e)}';
     } finally {
       _endLoad();
       notifyListeners();
@@ -1591,11 +1644,7 @@ class SuwayomiService extends ChangeNotifier {
         return '';
       }
     }
-    final localAppData = Platform.environment['LOCALAPPDATA'] ?? '';
-    final baseDir = localAppData.isNotEmpty
-        ? '$localAppData\\Yomihime\\backups'
-        : '${Directory.systemTemp.path}\\Yomihime\\backups';
-    final dir = await Directory(baseDir).create(recursive: true);
+    final dir = await Directory(autoBackupsDir).create(recursive: true);
     String pad(int n) => n.toString().padLeft(2, '0');
     final fileName =
         'auto_${now.year}${pad(now.month)}${pad(now.day)}_${pad(now.hour)}${pad(now.minute)}${pad(now.second)}.tachibk';
@@ -1603,10 +1652,11 @@ class SuwayomiService extends ChangeNotifier {
     final url = await client.createBackupUrl();
     await client.downloadBackupFile(url, savePath);
     // Keep only latest 5 auto backups
+    final autoName = RegExp(r'^auto_\d{8}_\d{6}\.tachibk$');
     final files = dir
         .listSync()
         .whereType<File>()
-        .where((f) => f.path.endsWith('.tachibk'))
+        .where((f) => autoName.hasMatch(p.basename(f.path)))
         .toList()
       ..sort((a, b) => b.statSync().modified.compareTo(a.statSync().modified));
     for (final old in files.skip(5)) {

@@ -2,9 +2,64 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:path/path.dart' as p;
 import 'package:pica_comic/utils/show_blurred_dialog.dart';
 import 'suwayomi_service.dart';
 import 'suwayomi_webdav_sync.dart';
+
+Future<String?> _pickDirectory(String title, String current) async {
+  final picker = FilePicker.platform;
+  final path = current.isNotEmpty && await Directory(current).exists()
+      ? await picker.getDirectoryPath(
+          dialogTitle: title,
+          initialDirectory: current,
+        )
+      : await picker.getDirectoryPath(dialogTitle: title);
+  final trimmed = path?.trim() ?? '';
+  if (trimmed.isEmpty || p.equals(trimmed, current)) return null;
+  return p.normalize(trimmed);
+}
+
+Future<bool> _prepareDirectory(String path, ValueChanged<String> notify) async {
+  try {
+    final dir = await Directory(path).create(recursive: true);
+    // Exclusive creation keeps an existing file safe even on a name collision.
+    final probe = File(p.join(
+      dir.path,
+      '.yomihime-${DateTime.now().microsecondsSinceEpoch}.tmp',
+    ));
+    await probe.create(exclusive: true);
+    await probe.delete();
+    return true;
+  } on FileSystemException {
+    notify('无法写入所选目录，请检查权限或选择其他目录');
+    return false;
+  }
+}
+
+Future<void> pickSuwayomiDownloadsDirectory(
+  BuildContext context,
+  SuwayomiService service,
+  ValueChanged<String> notify,
+) async {
+  const offline = '后端未连接，请连接后再修改下载目录';
+  if (!service.status.connected) return notify(offline);
+  final client = service.client;
+  final selected =
+      await _pickDirectory('选择下载目录', service.effectiveDownloadsPath);
+  if (!context.mounted || selected == null) return;
+  if (!await _prepareDirectory(selected, notify) || !context.mounted) return;
+  if (!service.status.connected) return notify(offline);
+  if (client != service.client) return notify('后端已切换，请重新选择目录');
+  try {
+    await service.updateDownloadSettings(downloadsPath: selected);
+    notify(p.equals(service.backendDownloadsPath, selected)
+        ? '已更新下载目录'
+        : '后端未确认所选目录，请检查下载设置');
+  } catch (_) {
+    notify('未能确认下载目录更新，请检查后端连接和目录权限');
+  }
+}
 
 class SuwayomiDataStoragePage extends StatefulWidget {
   const SuwayomiDataStoragePage({super.key, this.embedded = false});
@@ -34,6 +89,8 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
 
   bool _busy = false;
   bool _scanning = false;
+  int _scanId = 0;
+  late (String, String) _scannedPaths;
   int _downloadsBytes = 0;
   int _backupsBytes = 0;
   int _imageCacheBytes = 0;
@@ -70,19 +127,41 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
       }
     }
     _savedFields = values;
+    if (_scannedPaths != (_service.effectiveDownloadsPath, _appDataPath)) {
+      _scanStorageSizes();
+    }
     setState(() {});
   }
 
-  String get _appDataPath {
-    final localAppData = Platform.environment['LOCALAPPDATA'] ?? '';
-    if (localAppData.isNotEmpty) {
-      return '$localAppData${Platform.pathSeparator}Yomihime';
-    }
-    return '${Directory.systemTemp.path}${Platform.pathSeparator}Yomihime';
-  }
+  String get _appDataPath => _service.effectiveAppDataDir;
 
-  String get _autoBackupsPath =>
-      '$_appDataPath${Platform.pathSeparator}backups';
+  Future<void> _changeDataDirectory() => _runAction('修改数据目录失败', () async {
+        final selected = await _pickDirectory('选择数据目录', _appDataPath);
+        if (!mounted || selected == null) return;
+        final confirmed = await showBlurredDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: const Text('修改数据目录'),
+            scrollable: true,
+            content: Text('新目录为\n$selected\n\n'
+                '重启软件或本地后端后生效。原目录中的数据会保留，不会自动迁移或删除。'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: const Text('确认修改'),
+              ),
+            ],
+          ),
+        );
+        if (!mounted || confirmed != true) return;
+        if (!await _prepareDirectory(selected, _showNotice) || !mounted) return;
+        await _service.setCustomAppDataDir(selected);
+        _showNotice('已保存数据目录，重启软件或本地后端后生效');
+      });
 
   void _showNotice(String message) {
     if (!mounted) return;
@@ -140,15 +219,17 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
   }
 
   Future<void> _scanStorageSizes() async {
-    if (_scanning) return;
+    if (!mounted) return;
+    final scanId = ++_scanId;
+    _scannedPaths = (_service.effectiveDownloadsPath, _appDataPath);
     setState(() => _scanning = true);
     try {
       final downloadsPath = _service.effectiveDownloadsPath;
-      final backupsPath = _autoBackupsPath;
+      final backupsPath = _service.autoBackupsDir;
       final cacheDirs = [
-        '$_appDataPath${Platform.pathSeparator}Suwayomi${Platform.pathSeparator}cache',
-        '$_appDataPath${Platform.pathSeparator}Suwayomi${Platform.pathSeparator}thumbnails',
-        '$_appDataPath${Platform.pathSeparator}cache',
+        p.join(_service.effectiveServerRootDir, 'cache'),
+        p.join(_service.effectiveServerRootDir, 'thumbnails'),
+        p.join(_appDataPath, 'cache'),
       ];
       final results = await Future.wait([
         _computeDirSize(downloadsPath),
@@ -159,14 +240,14 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
           results.skip(2).fold<int>(0, (sum, value) => sum + value);
       final memCacheBytes =
           PaintingBinding.instance.imageCache.currentSizeBytes;
-      if (!mounted) return;
+      if (!mounted || scanId != _scanId) return;
       setState(() {
         _downloadsBytes = results[0];
         _backupsBytes = results[1];
         _imageCacheBytes = diskCacheBytes + memCacheBytes;
       });
     } finally {
-      if (mounted) setState(() => _scanning = false);
+      if (mounted && scanId == _scanId) setState(() => _scanning = false);
     }
   }
 
@@ -543,15 +624,24 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
         _PathRow(
           label: '下载目录',
           path: downloadsPath.isEmpty ? '未配置' : downloadsPath,
-          buttonLabel: '打开目录',
-          onPressed: () => _openDirectory(downloadsPath, '下载目录'),
+          onOpen: _busy ? null : () => _openDirectory(downloadsPath, '下载目录'),
+          onChange: _busy
+              ? null
+              : () => _runAction(
+                    '修改下载目录失败',
+                    () => pickSuwayomiDownloadsDirectory(
+                      context,
+                      _service,
+                      _showNotice,
+                    ),
+                  ),
         ),
         const SizedBox(height: 10),
         _PathRow(
           label: '数据目录',
           path: _appDataPath,
-          buttonLabel: '打开目录',
-          onPressed: () => _openDirectory(_appDataPath, '数据目录'),
+          onOpen: _busy ? null : () => _openDirectory(_appDataPath, '数据目录'),
+          onChange: _busy ? null : _changeDataDirectory,
         ),
       ],
     );
@@ -999,14 +1089,14 @@ class _PathRow extends StatelessWidget {
   const _PathRow({
     required this.label,
     required this.path,
-    required this.buttonLabel,
-    required this.onPressed,
+    required this.onOpen,
+    required this.onChange,
   });
 
   final String label;
   final String path;
-  final String buttonLabel;
-  final VoidCallback onPressed;
+  final VoidCallback? onOpen;
+  final VoidCallback? onChange;
 
   @override
   Widget build(BuildContext context) {
@@ -1023,31 +1113,56 @@ class _PathRow extends StatelessWidget {
           color: colors.outlineVariant.withValues(alpha: isAmoled ? .48 : .30),
         ),
       ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(label, style: textTheme.labelLarge),
-                const SizedBox(height: 2),
-                SelectableText(
-                  path,
-                  style: textTheme.bodySmall?.copyWith(
-                    color: colors.onSurfaceVariant,
-                  ),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final details = Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(label, style: textTheme.labelLarge),
+              const SizedBox(height: 2),
+              SelectableText(
+                path,
+                style: textTheme.bodySmall?.copyWith(
+                  color: colors.onSurfaceVariant,
                 ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 12),
-          OutlinedButton.icon(
-            onPressed: onPressed,
-            icon: const Icon(Icons.folder_open_outlined, size: 17),
-            label: Text(buttonLabel),
-          ),
-        ],
+              ),
+            ],
+          );
+          final actions = Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              OutlinedButton.icon(
+                onPressed: onOpen,
+                icon: const Icon(Icons.folder_open_outlined, size: 17),
+                label: const Text('打开目录'),
+              ),
+              OutlinedButton.icon(
+                onPressed: onChange,
+                icon: const Icon(Icons.edit_outlined, size: 17),
+                label: const Text('修改目录'),
+              ),
+            ],
+          );
+          if (constraints.maxWidth < 520) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [details, const SizedBox(height: 8), actions],
+            );
+          }
+          return Row(
+            children: [
+              Expanded(child: details),
+              const SizedBox(width: 12),
+              ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: constraints.maxWidth * .65,
+                ),
+                child: actions,
+              ),
+            ],
+          );
+        },
       ),
     );
   }
