@@ -37,6 +37,12 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Apply backend CI Gradle settings
+        run: |
+          gradle_home="${GRADLE_USER_HOME:-$HOME/.gradle}"
+          mkdir -p "$gradle_home"
+          cp backend/.github/runner-files/ci-gradle.properties "$gradle_home/gradle.properties"
+
       - name: Build shadow JAR
         working-directory: backend
         run: |
