@@ -6,6 +6,7 @@ import 'package:pica_comic/base.dart' show appdata;
 import 'package:pica_comic/main.dart' show MyApp;
 import 'package:pica_comic/pages/welcome_page.dart';
 
+import 'suwayomi_data_storage_page.dart' show pickSuwayomiDownloadsDirectory;
 import 'suwayomi_kosync_page.dart';
 import 'suwayomi_models.dart';
 import 'suwayomi_nav_order_dialog.dart';
@@ -622,15 +623,10 @@ class _SuwayomiDownloadUpdateSettingsSectionState
         }
       });
 
-  Future<void> _pickDownloadsDirectory() => run('更新下载目录失败', () async {
-        final client = service.client;
-        final path =
-            await FilePicker.platform.getDirectoryPath(dialogTitle: '选择后端下载目录');
-        if (path == null || path.isEmpty) return;
-        if (client != service.client) throw StateError('服务器连接已切换，请重新选择目录。');
-        await service.updateDownloadSettings(downloadsPath: path);
-        notify('已将下载目录设为：$path');
-      });
+  Future<void> _pickDownloadsDirectory() => run(
+        '修改下载目录失败',
+        () => pickSuwayomiDownloadsDirectory(context, service, notify),
+      );
 
   @override
   Widget build(BuildContext context) {

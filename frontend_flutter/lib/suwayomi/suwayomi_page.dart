@@ -4741,7 +4741,10 @@ class _SuwayomiPageState extends State<SuwayomiPage>
                             .addRepoAndFetch(_repoController.text);
                         if (!mounted) return;
                         setState(() => _repoNotice = msg);
-                        _repoController.clear();
+                        if (!msg.startsWith('添加/拉取失败') &&
+                            !msg.startsWith('请输入')) {
+                          _repoController.clear();
+                        }
                       },
               ),
               const SizedBox(width: 8),

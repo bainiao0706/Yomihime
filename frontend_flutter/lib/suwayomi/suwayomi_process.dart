@@ -61,10 +61,106 @@ class SuwayomiProcessManager {
     }
   }
 
+  static ({String host, int port})? _parseProxySpec(String? raw) {
+    if (raw == null) return null;
+    var text = raw.trim();
+    if (text.isEmpty || text == '0' || text.toLowerCase() == 'no proxy') {
+      return null;
+    }
+    // Windows ProxyServer may look like "http=127.0.0.1:7897;https=127.0.0.1:7897"
+    if (text.contains('=')) {
+      String? pick;
+      for (final part in text.split(';')) {
+        final item = part.trim();
+        if (item.toLowerCase().startsWith('https=')) {
+          pick = item.substring(6).trim();
+          break;
+        }
+        if (pick == null && item.toLowerCase().startsWith('http=')) {
+          pick = item.substring(5).trim();
+        }
+      }
+      if (pick == null) return null;
+      text = pick;
+    }
+    // Strip optional URL scheme and trailing path.
+    text = text.replaceFirst(RegExp(r'^https?://', caseSensitive: false), '');
+    final slash = text.indexOf('/');
+    if (slash >= 0) text = text.substring(0, slash);
+    final at = text.lastIndexOf('@');
+    if (at >= 0) text = text.substring(at + 1);
+    final colon = text.lastIndexOf(':');
+    if (colon <= 0 || colon >= text.length - 1) return null;
+    final host = text.substring(0, colon).trim().replaceAll('[', '').replaceAll(']', '');
+    final port = int.tryParse(text.substring(colon + 1).trim());
+    if (host.isEmpty || port == null || port <= 0 || port > 65535) return null;
+    return (host: host, port: port);
+  }
+
+  static Future<({String host, int port})?> _detectSystemHttpProxy() async {
+    if (Platform.isWindows) {
+      try {
+        final en = await Process.run('reg', [
+          'query',
+          r'HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings',
+          '/v',
+          'ProxyEnable',
+        ]).timeout(const Duration(seconds: 2));
+        final enOut = en.stdout.toString();
+        if (en.exitCode == 0 && RegExp(r'ProxyEnable\s+REG_DWORD\s+0x0*1\b', caseSensitive: false).hasMatch(enOut)) {
+          final srv = await Process.run('reg', [
+            'query',
+            r'HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings',
+            '/v',
+            'ProxyServer',
+          ]).timeout(const Duration(seconds: 2));
+          final match = RegExp(r'ProxyServer\s+REG_SZ\s+(.+)').firstMatch(srv.stdout.toString());
+          final parsed = _parseProxySpec(match?.group(1));
+          if (parsed != null) return parsed;
+        }
+      } catch (_) {}
+    }
+    for (final key in const ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy']) {
+      final parsed = _parseProxySpec(Platform.environment[key]);
+      if (parsed != null) return parsed;
+    }
+    return null;
+  }
+
+  static Future<bool> _isTcpReachable(String host, int port) async {
+    try {
+      final socket = await Socket.connect(
+        host,
+        port,
+        timeout: const Duration(milliseconds: 400),
+      );
+      socket.destroy();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<List<String>> resolveJvmProxyArgs({String? httpProxy}) async {
+    final args = <String>['-Djava.net.useSystemProxies=true'];
+    final target = _parseProxySpec(httpProxy) ?? await _detectSystemHttpProxy();
+    if (target != null && await _isTcpReachable(target.host, target.port)) {
+      args.addAll([
+        '-Dhttp.proxyHost=${target.host}',
+        '-Dhttp.proxyPort=${target.port}',
+        '-Dhttps.proxyHost=${target.host}',
+        '-Dhttps.proxyPort=${target.port}',
+        '-Dhttp.nonProxyHosts=localhost|127.*|[::1]',
+      ]);
+    }
+    return args;
+  }
+
   Future<void> start({
     required String jarPath,
     int port = 4567,
     String? rootDir,
+    String? httpProxy,
   }) async {
     if (isRunning || _starting) return;
     _starting = true;
@@ -89,10 +185,12 @@ class SuwayomiProcessManager {
         } catch (_) {}
       }
       final javaExe = resolveJavaExecutable();
+      final proxyArgs = await resolveJvmProxyArgs(httpProxy: httpProxy);
       final proc = await Process.start(
         javaExe,
         [
           '-Djava.awt.headless=true',
+          ...proxyArgs,
           '-Dsuwayomi.tachidesk.config.server.rootDir=${dataDir.path}',
           '-Dsuwayomi.tachidesk.config.server.ip=127.0.0.1',
           '-Dsuwayomi.tachidesk.config.server.port=$port',
