@@ -1,0 +1,178 @@
+package suwayomi.tachidesk.manga.impl.util.storage
+
+/*
+ * Copyright (C) Contributors to the Suwayomi project
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+import libcore.net.MimeUtils
+import okhttp3.Response
+import java.io.File
+import java.io.FileInputStream
+import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import kotlin.coroutines.cancellation.CancellationException
+
+object ImageResponse {
+    private fun pathToInputStream(path: String): InputStream = FileInputStream(path).buffered()
+
+    private val knownExtensions = ImageUtil.ImageType.entries.map { it.extension } + listOf("jpeg", "tmp")
+
+    /** find file with name when file extension is not known */
+    fun findFileNameStartingWith(
+        directoryPath: String,
+        fileName: String,
+    ): String? {
+        // avoids listing the whole directory when possible
+        knownExtensions.firstOrNull { File(directoryPath, "$fileName.$it").isFile }?.let {
+            return "$directoryPath/$fileName.$it"
+        }
+
+        val target = "$fileName."
+        File(directoryPath).listFiles().orEmpty().forEach { file ->
+            if (file.name.startsWith(target)) {
+                return "$directoryPath/${file.name}"
+            }
+        }
+        return null
+    }
+
+    fun getCachedImageResponse(
+        cachedFile: String,
+        filePath: String,
+    ): Pair<InputStream, String> {
+        val fileType = cachedFile.substringAfter("$filePath.")
+        return Pair(
+            pathToInputStream(cachedFile),
+            "image/$fileType",
+        )
+    }
+
+    /**
+     * Get a cached image response
+     *
+     * Note: The caller should also call [ImageResponse.clearCachedImage] when appropriate
+     *
+     * @param cacheSavePath where to save the cached image. Caller should decide to use perma cache or temp cache (OS temp dir)
+     * @param fileName what the saved cache file should be named
+     */
+    suspend fun getImageResponse(
+        saveDir: String,
+        fileName: String,
+        staleBefore: Long = 0,
+        fetcher: suspend () -> Response,
+    ): Pair<InputStream, String> {
+        File(saveDir).mkdirs()
+
+        val cachedFile = findFileNameStartingWith(saveDir, fileName)
+        val filePath = "$saveDir/$fileName"
+
+        // in case the cached file is a ".tmp" file something went wrong with the previous download, and it has to be downloaded again
+        val reusableCachedFile = cachedFile?.takeUnless { it.endsWith(".tmp") }
+
+        if (reusableCachedFile == null) {
+            return fetchAndSaveImage(saveDir, fileName, fetcher)
+        }
+
+        if (File(reusableCachedFile).lastModified() >= staleBefore) {
+            return getCachedImageResponse(reusableCachedFile, filePath)
+        }
+
+        return try {
+            refreshCachedImage(reusableCachedFile, filePath, fetcher)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            getCachedImageResponse(reusableCachedFile, filePath)
+        }
+    }
+
+    private suspend fun fetchAndSaveImage(
+        saveDir: String,
+        fileName: String,
+        fetcher: suspend () -> Response,
+    ): Pair<InputStream, String> {
+        val filePath = "$saveDir/$fileName"
+        return fetcher().use { response ->
+            check(response.code == 200) { "request error! ${response.code}" }
+            val (actualSavePath, imageType) =
+                saveImage(filePath, response.body.byteStream(), response.header("Content-Type"))
+            File("$filePath.tmp").delete()
+            pathToInputStream(actualSavePath) to imageType
+        }
+    }
+
+    private suspend fun refreshCachedImage(
+        cachedFile: String,
+        filePath: String,
+        fetcher: suspend () -> Response,
+    ): Pair<InputStream, String> {
+        return fetcher().use { response ->
+            if (response.code != 200) {
+                throw Exception("request error! ${response.code}")
+            }
+
+            val newImage = response.body.bytes()
+            val currentImage = File(cachedFile)
+
+            if (currentImage.readBytes().contentEquals(newImage)) {
+                currentImage.setLastModified(System.currentTimeMillis())
+                return@use getCachedImageResponse(cachedFile, filePath)
+            }
+
+            val (actualSavePath, imageType) =
+                saveImage(
+                    filePath,
+                    newImage.inputStream(),
+                    response.header("Content-Type"),
+                )
+            if (actualSavePath != cachedFile) {
+                currentImage.delete()
+            }
+            pathToInputStream(actualSavePath) to imageType
+        }
+    }
+
+    /** Save image safely */
+    fun saveImage(
+        filePath: String,
+        image: InputStream,
+        mimeType: String?,
+    ): Pair<String, String> {
+        val mimeType = mimeType?.takeIf { it.startsWith("image/") }?.lowercase()
+        var temporaryFile: File? = null
+        try {
+            val tmpSaveFile = image.use { input ->
+                val cacheDir = File(filePath).absoluteFile.parentFile
+                val temp = Files.createTempFile(cacheDir.parentFile.toPath(), "image-", ".tmp").toFile()
+                temporaryFile = temp
+                temp.outputStream().use { input.copyTo(it) }
+                temp
+            }
+            val imageType =
+                ImageUtil.findImageType { tmpSaveFile.inputStream() }
+                    ?: ImageUtil.ImageType.entries.find { it.mime == mimeType }
+            val extension = imageType?.extension ?: mimeType?.let(MimeUtils::guessExtensionFromMimeType) ?: "jpg"
+            val actualSavePath = "$filePath.$extension"
+            Files.move(tmpSaveFile.toPath(), File(actualSavePath).toPath(), StandardCopyOption.REPLACE_EXISTING)
+            return actualSavePath to (imageType?.mime ?: mimeType ?: "image/jpeg")
+        } finally {
+            temporaryFile?.delete()
+        }
+    }
+
+    fun clearCachedImage(
+        saveDir: String,
+        fileName: String,
+    ) {
+        val cachedFile = findFileNameStartingWith(saveDir, fileName)
+        cachedFile?.also {
+            File(it).delete()
+        }
+    }
+
+    fun clearImages(saveDir: String): Boolean = File(saveDir).deleteRecursively()
+}

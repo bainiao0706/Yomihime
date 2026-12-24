@@ -1,0 +1,285 @@
+part of 'settings_page.dart';
+
+// Use SettingsPage IDs directly. Never translate through the old tab order.
+int _picaCategory(int category) {
+  assert(_SettingsPageState._visibleCategoryIndices.contains(category));
+  return category;
+}
+
+class _SettingsSearchEntry {
+  const _SettingsSearchEntry(this.title, this.category,
+      {this.keywords = const [], this.visible});
+  final String title;
+  final int category;
+  final List<String> keywords;
+  final bool Function()? visible;
+  String get path => categories[_picaCategory(category)].tl;
+}
+
+final _settingsSearchIndex = <_SettingsSearchEntry>[
+  const _SettingsSearchEntry('主题选择', 5, keywords: ['主题颜色', 'accent', 'color']),
+  const _SettingsSearchEntry('主题模式', 5,
+      keywords: ['深色模式', 'dark', 'light', '跟随系统']),
+  const _SettingsSearchEntry('字体', 5, keywords: ['font']),
+  const _SettingsSearchEntry('导入字体', 5),
+  const _SettingsSearchEntry('字体管理器', 5),
+  const _SettingsSearchEntry('Fluent UI', 5),
+  const _SettingsSearchEntry('液态玻璃效果和导航栏', 5, keywords: ['liquid', 'glass']),
+  const _SettingsSearchEntry('显示章节评论', 5),
+  const _SettingsSearchEntry('下载时保存章节评论', 5),
+  _SettingsSearchEntry('下载漫画时保存普通评论', 5, visible: () => !App.isFluent),
+  _SettingsSearchEntry('高刷新率模式', 5,
+      visible: () => App.isAndroid && !App.isFluent),
+  const _SettingsSearchEntry('AMOLED 纯黑深色模式', 5, keywords: ['纯黑色模式', 'oled']),
+  const _SettingsSearchEntry('详情页全景封面', 5, keywords: ['panorama']),
+  const _SettingsSearchEntry('紧凑桌面卡片密度', 5, keywords: ['紧凑卡片', 'compact']),
+  const _SettingsSearchEntry('自定义导航栏排序', 5, keywords: ['nav', '导航顺序', '主页布局']),
+  const _SettingsSearchEntry('隐藏「订阅」标签页', 15),
+  const _SettingsSearchEntry('将「订阅」设为浏览默认第一标签', 15),
+  const _SettingsSearchEntry('图源与聚合搜索中隐藏已在书架的作品', 15),
+  const _SettingsSearchEntry('图源浏览默认展开筛选', 15),
+  const _SettingsSearchEntry('漫画详情页显示相关推荐', 15),
+  const _SettingsSearchEntry('显示书架顶部继续阅读栏', 15, keywords: ['resume']),
+  const _SettingsSearchEntry('添加到书架的默认分类', 15),
+  const _SettingsSearchEntry('添加到书架时自动拉取章节与元数据', 15),
+  const _SettingsSearchEntry('按分类独立记住书架排序', 15),
+  const _SettingsSearchEntry('阅读模式', 2,
+      keywords: ['gallery', 'continuous', '双页', '连续', '从右至左']),
+  const _SettingsSearchEntry('首页显示单张图片', 2),
+  const _SettingsSearchEntry('图片缩放', 2),
+  const _SettingsSearchEntry('点按翻页', 2, keywords: ['翻页模式', 'tap']),
+  const _SettingsSearchEntry('反转点按翻页', 2),
+  _SettingsSearchEntry('使用音量键翻页', 2,
+      keywords: ['volume'], visible: () => App.isAndroid),
+  const _SettingsSearchEntry('自动翻页时间间隔', 2, keywords: ['自动翻页间隔', 'auto']),
+  const _SettingsSearchEntry('宽屏时显示控制按钮', 2),
+  _SettingsSearchEntry('保持屏幕常亮', 2,
+      keywords: ['awake'], visible: () => App.isAndroid),
+  const _SettingsSearchEntry('深色模式下降低图片亮度', 2),
+  _SettingsSearchEntry('固定屏幕方向', 2, visible: () => App.isAndroid),
+  _SettingsSearchEntry('始终显示状态栏', 2,
+      keywords: ['系统状态栏'], visible: () => App.isMobile),
+  _SettingsSearchEntry('在阅读器中显示时间和电量信息', 2, visible: () => App.isMobile),
+  const _SettingsSearchEntry('图片预加载', 2, keywords: ['预加载图片数量', 'preload']),
+  const _SettingsSearchEntry('双击缩放', 2, keywords: ['zoom']),
+  const _SettingsSearchEntry('长按缩放', 2),
+  const _SettingsSearchEntry('显示页面信息', 2, keywords: ['页码']),
+  const _SettingsSearchEntry('使用深色背景', 2),
+  const _SettingsSearchEntry('背景颜色', 2, keywords: ['阅读背景颜色', 'background']),
+  const _SettingsSearchEntry('色彩滤镜', 2, keywords: ['filter']),
+  const _SettingsSearchEntry('画面变暗', 2, keywords: ['亮度']),
+  const _SettingsSearchEntry('连续模式页面间距', 2, keywords: ['页面间隙']),
+  const _SettingsSearchEntry('跳过已读章节', 2),
+  const _SettingsSearchEntry('跳过已筛选章节', 2),
+  const _SettingsSearchEntry('跳过重复章节', 2),
+  const _SettingsSearchEntry('显示章节过渡页', 2),
+  const _SettingsSearchEntry('保留已阅读作品的阅读位置', 2, keywords: ['阅读进度']),
+  const _SettingsSearchEntry('自动进入条漫模式', 2, keywords: ['webtoon', '自适应']),
+  const _SettingsSearchEntry('条漫侧边留白', 2),
+  const _SettingsSearchEntry('条漫点按按页滚动', 2),
+  const _SettingsSearchEntry('双页中间空白', 2),
+  const _SettingsSearchEntry('裁剪边缘', 2, keywords: ['crop']),
+  const _SettingsSearchEntry('拆分双页/宽图', 2, keywords: ['split']),
+  const _SettingsSearchEntry('旋转横向图片', 2, keywords: ['宽图', 'rotate']),
+  const _SettingsSearchEntry('翻页动画', 2, keywords: ['页面动画']),
+  const _SettingsSearchEntry('捏合放大', 2, keywords: ['zoom']),
+  const _SettingsSearchEntry('禁用缩小', 2),
+  _SettingsSearchEntry('进入阅读器时自动全屏', 2, visible: () => App.isDesktop),
+  _SettingsSearchEntry('空闲时隐藏鼠标指针', 2, visible: () => App.isDesktop),
+  const _SettingsSearchEntry('反转滚轮翻页方向', 2),
+  const _SettingsSearchEntry('连续模式滚轮速度', 2, keywords: ['鼠标滚动速度']),
+  const _SettingsSearchEntry('积极地加载页面', 2, keywords: ['整章预加载']),
+  const _SettingsSearchEntry('长按/右键操作菜单', 2),
+  const _SettingsSearchEntry('按作品标题分文件夹保存图片', 2),
+  const _SettingsSearchEntry('自定义阅读器底部按钮', 2, keywords: ['工具栏']),
+  const _SettingsSearchEntry('打开下载目录', 14),
+  const _SettingsSearchEntry('修改目录', 14, keywords: ['下载路径']),
+  const _SettingsSearchEntry('恢复默认目录', 14),
+  const _SettingsSearchEntry('下载为 CBZ 压缩包', 14),
+  const _SettingsSearchEntry('读完自动删除已下载章节', 14, keywords: ['读完清理']),
+  const _SettingsSearchEntry('手动标记为已读后删除', 14),
+  const _SettingsSearchEntry('允许删除添加了书签的章节', 14),
+  const _SettingsSearchEntry('阅读时预先下载下一话', 14, keywords: ['预下载']),
+  const _SettingsSearchEntry('更新策略与缓存清理', 14, keywords: ['自动更新']),
+  const _SettingsSearchEntry('自动下载新章节', 14),
+  const _SettingsSearchEntry('自动下载时跳过已有未读章节的漫画', 14),
+  const _SettingsSearchEntry('自动下载时忽略重新上传的章节', 14),
+  const _SettingsSearchEntry('每次自动下载的新章节上限', 14),
+  const _SettingsSearchEntry('下载线程数', 14),
+  const _SettingsSearchEntry('同时下载数', 14, keywords: ['并行下载数']),
+  const _SettingsSearchEntry('定时全局更新间隔', 14),
+  const _SettingsSearchEntry('更新时排除有未读章节的漫画', 14),
+  const _SettingsSearchEntry('更新时排除尚未开始阅读的漫画', 14),
+  const _SettingsSearchEntry('更新时排除已完结的漫画', 14),
+  const _SettingsSearchEntry('清理缓存页面与缩略图', 14),
+  const _SettingsSearchEntry('清理所有缩略图', 14),
+  const _SettingsSearchEntry('清理全局 Cookie 与 WebView 缓存', 14),
+  _SettingsSearchEntry('Windows 原生更新通知', 14, visible: () => App.isWindows),
+  _SettingsSearchEntry('测试通知', 14, visible: () => App.isWindows),
+  const _SettingsSearchEntry('追踪器账号', 16, keywords: [
+    'MAL',
+    'AniList',
+    'Bangumi',
+    'MangaUpdates',
+    'tracker',
+    '管理账号'
+  ]),
+  const _SettingsSearchEntry('添加到书架时自动打开进度记录菜单', 16),
+  const _SettingsSearchEntry('阅读后自动同步进度', 16),
+  const _SettingsSearchEntry('标记为已读时同步章节进度', 16),
+  const _SettingsSearchEntry('KOReader 同步', 16),
+  const _SettingsSearchEntry('存储位置与占用', 17, keywords: ['缓存大小']),
+  const _SettingsSearchEntry('打开下载目录', 17),
+  const _SettingsSearchEntry('打开数据目录', 17),
+  const _SettingsSearchEntry('创建备份', 17, keywords: ['backup', '导出']),
+  const _SettingsSearchEntry('还原备份', 17, keywords: ['restore', '导入', '恢复']),
+  const _SettingsSearchEntry('立即自动备份', 17),
+  const _SettingsSearchEntry('自动备份频率', 17),
+  const _SettingsSearchEntry('清除章节页面缓存', 17, keywords: ['清除缓存']),
+  const _SettingsSearchEntry('清除封面与缩略图缓存', 17),
+  const _SettingsSearchEntry('启动时清除章节缓存', 17),
+  const _SettingsSearchEntry('导出书架列表', 17,
+      keywords: ['CSV', 'JSON', '导出 CSV', '导出 JSON']),
+  const _SettingsSearchEntry('WebDAV 云同步', 17, keywords: ['数据同步', 'sync']),
+  const _SettingsSearchEntry('WebDAV 服务器 URL', 17),
+  const _SettingsSearchEntry('WebDAV 用户名', 17),
+  const _SettingsSearchEntry('WebDAV 密码', 17),
+  const _SettingsSearchEntry('WebDAV 数据文件夹', 17),
+  const _SettingsSearchEntry('WebDAV 保存配置', 17),
+  const _SettingsSearchEntry('WebDAV 测试连接', 17),
+  const _SettingsSearchEntry('WebDAV 上传同步', 17),
+  const _SettingsSearchEntry('WebDAV 从云端恢复', 17),
+  const _SettingsSearchEntry('WebDAV 自动同步频率', 17),
+  const _SettingsSearchEntry('WebDAV 显示同步进度', 17),
+  const _SettingsSearchEntry('应用锁', 18,
+      keywords: ['lock', 'privacy', '解锁', '密码']),
+  const _SettingsSearchEntry('修改应用锁密码', 18, keywords: ['password']),
+  const _SettingsSearchEntry('立即锁定', 18),
+  const _SettingsSearchEntry('隐藏通知内容', 18),
+  const _SettingsSearchEntry('无痕模式', 18, keywords: ['incognito']),
+  const _SettingsSearchEntry('立即重新锁定隐藏分类', 18),
+  const _SettingsSearchEntry('发送匿名崩溃日志', 18, keywords: ['crash']),
+  const _SettingsSearchEntry('清除全局 Cookie 与 WebView 缓存', 19),
+  const _SettingsSearchEntry('清除本地 WebView 数据', 19),
+  const _SettingsSearchEntry('DNS over HTTPS', 19),
+  const _SettingsSearchEntry('默认 User-Agent 字符串', 19,
+      keywords: ['UA', 'useragent']),
+  const _SettingsSearchEntry('刷新书架封面', 19),
+  const _SettingsSearchEntry('预加载书架封面颜色', 19),
+  const _SettingsSearchEntry('重置各作品阅读器独立设置', 19),
+  const _SettingsSearchEntry('更新书架漫画标题以匹配图源', 19),
+  const _SettingsSearchEntry('禁用非 ASCII 文件名', 19),
+  const _SettingsSearchEntry('包含章节 URL 哈希值', 19),
+  const _SettingsSearchEntry('日志级别', 19),
+  const _SettingsSearchEntry('打开 Debug 诊断菜单', 19,
+      keywords: ['连接状态', '版本', '有效下载目录']),
+  const _SettingsSearchEntry('按键与手柄', 20,
+      keywords: ['keyboard', 'gamepad', 'xbox', '快捷键', '手柄', 'xinput']),
+  const _SettingsSearchEntry('启用键盘控制', 20, keywords: ['keyboard', 'shortcut']),
+  const _SettingsSearchEntry('启用 Xbox 手柄', 20,
+      keywords: ['gamepad', 'controller', 'xbox', '手柄']),
+  const _SettingsSearchEntry('摇杆死区', 20, keywords: ['deadzone', 'stick', '摇杆']),
+  const _SettingsSearchEntry('摇杆滚动速度', 20, keywords: ['speed', 'scroll', '摇杆']),
+  const _SettingsSearchEntry('关于 Yomihime', 9,
+      keywords: ['about', 'version', '版本', '关于']),
+  const _SettingsSearchEntry('检查更新', 9,
+      keywords: ['update', 'release', '更新']),
+  const _SettingsSearchEntry('GitHub 仓库', 9,
+      keywords: ['github', 'repo', '源码', '地址']),
+  const _SettingsSearchEntry('更新日志', 9, keywords: ['changelog', 'releases']),
+  const _SettingsSearchEntry('开源许可', 9, keywords: ['license', 'MIT', 'GPL']),
+  const _SettingsSearchEntry('服务器地址', 13,
+      keywords: ['Suwayomi', 'Server', 'URL']),
+  const _SettingsSearchEntry('认证方式', 13, keywords: ['用户名', '密码', 'auth']),
+  const _SettingsSearchEntry('保存并连接', 13),
+  const _SettingsSearchEntry('测试连接', 13),
+  const _SettingsSearchEntry('本地 Suwayomi-Server JAR 路径', 13,
+      keywords: ['本地托管']),
+  const _SettingsSearchEntry('启动本地后端', 13),
+  const _SettingsSearchEntry('停止本地后端', 13),
+  const _SettingsSearchEntry('导出备份', 13,
+      keywords: ['tachibk', 'Komikku', 'Mihon']),
+  const _SettingsSearchEntry('导入恢复备份', 13,
+      keywords: ['tachibk', 'Komikku', 'Mihon']),
+  const _SettingsSearchEntry('AI 翻译', 3, keywords: ['translate', 'OCR', 'LLM']),
+  const _SettingsSearchEntry('阅读时翻译页面', 3),
+  const _SettingsSearchEntry('LLM 服务商', 3,
+      keywords: ['API', 'model', '自定义翻译脚本']),
+  const _SettingsSearchEntry('源语言', 3),
+  const _SettingsSearchEntry('目标语言', 3),
+  const _SettingsSearchEntry('自定义语言', 3),
+  const _SettingsSearchEntry('测试翻译', 3),
+  const _SettingsSearchEntry('翻译提示词', 3, keywords: ['prompt', 'token']),
+  const _SettingsSearchEntry('性能模式', 3),
+  const _SettingsSearchEntry('文字消除', 3, keywords: ['inpaint']),
+  const _SettingsSearchEntry('翻译模型', 3),
+  const _SettingsSearchEntry('预翻译每次请求合并页数', 3),
+  const _SettingsSearchEntry('OCR 并行数', 3),
+  const _SettingsSearchEntry('图片下载并发数', 3),
+  const _SettingsSearchEntry('翻译请求并发数', 3),
+  const _SettingsSearchEntry('AI 翻译怎么用', 3),
+  const _SettingsSearchEntry('清除翻译结果', 3),
+  const _SettingsSearchEntry('图像增强', 4, keywords: ['sharpen', 'enhance']),
+  const _SettingsSearchEntry('锐化强度', 4),
+  const _SettingsSearchEntry('清晰度', 4),
+  const _SettingsSearchEntry('对比度', 4),
+  const _SettingsSearchEntry('色彩鲜艳度', 4),
+  const _SettingsSearchEntry('代理设置', 8,
+      keywords: ['vpn', 'socks', 'http', 'proxy']),
+  const _SettingsSearchEntry('Hosts', 8, keywords: ['DNS覆写', '规则']),
+  const _SettingsSearchEntry('应用日志', 11, keywords: ['logs', 'error']),
+  const _SettingsSearchEntry('导出日志', 11),
+  const _SettingsSearchEntry('上次运行的日志', 11),
+  const _SettingsSearchEntry('重新加载配置文件', 12),
+  const _SettingsSearchEntry('打开日志', 12),
+  const _SettingsSearchEntry('忽略证书错误', 12, keywords: ['ssl', 'tls']),
+  const _SettingsSearchEntry('JS 求值器', 12, keywords: ['javascript', 'eval']),
+];
+
+List<_SettingsSearchEntry> _matchSettingsSearch(String query,
+    {Iterable<_SettingsSearchEntry>? entries}) {
+  final q = query.trim().toLowerCase();
+  if (q.isEmpty) return const [];
+  bool matches(String text) =>
+      text.toLowerCase().contains(q) ||
+      text.tl.toLowerCase().contains(q) ||
+      (AppTranslation.zhSource(text)?.toLowerCase().contains(q) ?? false);
+  return (entries ?? _settingsSearchIndex)
+      .where((e) =>
+          _SettingsPageState._visibleCategoryIndices.contains(e.category) &&
+          (e.visible?.call() ?? true) &&
+          (matches(e.title) ||
+              matches(categories[e.category]) ||
+              e.keywords.any(matches)))
+      .toList();
+}
+
+/// Builds the search results list shown in place of the category list while a
+/// query is active. Selecting a result opens its category.
+Widget _buildSettingsSearchResults(
+  BuildContext context,
+  String query,
+  void Function(_SettingsSearchEntry entry) onOpen, {
+  Iterable<_SettingsSearchEntry>? entries,
+}) {
+  final results = _matchSettingsSearch(query, entries: entries);
+  if (results.isEmpty) {
+    return Center(
+      child: Text("没有匹配的设置".tl, style: ts.s14),
+    ).paddingTop(32);
+  }
+  return ListView.builder(
+    padding: EdgeInsets.only(bottom: MediaQuery.paddingOf(context).bottom),
+    itemCount: results.length,
+    itemBuilder: (context, index) {
+      final e = results[index];
+      return ListTile(
+        key: ValueKey('settings-result-${e.category}-${e.title}'),
+        leading: Icon(icons[_picaCategory(e.category)]),
+        title: Text(e.title.tl),
+        subtitle: Text(e.path),
+        onTap: () => onOpen(e),
+      );
+    },
+  );
+}
