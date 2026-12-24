@@ -1,0 +1,44 @@
+Yomihime — Third-Party Notices and Attribution
+===============================================
+
+Yomihime incorporates, adapts, and/or derives from the following open-source
+projects. All original copyright notices, license files, and source file header
+notices from upstream projects are preserved unmodified.
+
+-------------------------------------------------------------------------------
+1. PicaComic (Frontend Shell, Reader & Base Components)
+-------------------------------------------------------------------------------
+- Upstream Repository: https://github.com/bainiao0706/PicaComic
+- Reference Commit:    a3bd13d2eb7f3e124a36e804c8a39251d9ef5ded
+- Original Copyright:  Copyright (c) 2023 Nyne
+- License:             MIT License
+- Preserved License:   frontend_flutter/LICENSE
+                       THIRD_PARTY_LICENSES/PicaComic-MIT.txt
+
+-------------------------------------------------------------------------------
+2. Suwayomi-Server (Backend Engine & Extension Runtime)
+-------------------------------------------------------------------------------
+- Upstream Repository: https://github.com/Suwayomi/Suwayomi-Server
+- Reference Commit:    c10e0a66367bf4053de972d4f55dfeaa27f5ac41
+- Original Copyright:  Copyright (C) Contributors to the Suwayomi project
+- License:             Mozilla Public License Version 2.0 (MPL-2.0)
+- Preserved License:   backend/LICENSE
+                       THIRD_PARTY_LICENSES/Suwayomi-Server-MPL-2.0.txt
+- Note: Under MPL-2.0, all modified Covered Software files in backend/ remain
+  subject to the terms of the Mozilla Public License, v. 2.0.
+
+-------------------------------------------------------------------------------
+3. Komikku (Feature, Workflow & UI Design Reference / Earlier Prototype Origin)
+-------------------------------------------------------------------------------
+- Upstream Repository: https://github.com/komikku-app/komikku
+- Reference Commit:    1cda457c90aa92fee885c73ecf4037641ca8e107
+- License:             Apache License, Version 2.0
+- Preserved License:   THIRD_PARTY_LICENSES/Komikku-Apache-2.0.txt
+
+-------------------------------------------------------------------------------
+Notice of Modifications (Apache-2.0 §4(b) & MPL-2.0 §3.3)
+-------------------------------------------------------------------------------
+Files derived from the upstream projects above have been modified for Yomihime.
+Original upstream copyright notices and license headers have not been removed.
+A detailed summary of modifications is maintained in CHANGES.md at the root of
+this repository.
