@@ -3,6 +3,7 @@ library pica_reader;
 import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
+import 'package:file_selector/file_selector.dart' show getDirectoryPath;
 import 'package:battery_plus/battery_plus.dart';
 
 import 'package:flutter/gestures.dart';
@@ -45,6 +46,7 @@ import 'package:pica_comic/pages/reader/shader_image.dart';
 import 'package:pica_comic/pages/settings/image_enhance_preview.dart';
 import 'package:pica_comic/foundation/image_translation/llm_translator.dart';
 import 'package:pica_comic/foundation/image_translation/translation_config.dart';
+import 'package:pica_comic/foundation/image_translation/translation_models.dart';
 import 'package:pica_comic/foundation/image_translation/translation_service.dart';
 import 'package:pica_comic/foundation/image_translation/translation_store.dart';
 import 'package:pica_comic/foundation/image_translation/translation_types.dart';
@@ -390,8 +392,11 @@ class ComicReadingPage extends StatelessWidget {
       BaseImageProvider.setCacheSizeLimit(100 * 1024 * 1024);
       ImageTranslationService.instance
           .addListener(logic.refreshTranslatedImages);
+      TranslationModels.availability.addListener(logic.refreshTranslatedImages);
       logic.openEpsView = openEpsDrawer;
       logic.saveCurrentImageCallback = saveCurrentImage;
+      logic.saveTranslatedCallback = () => saveCurrentImage(translatedOnly: true);
+      logic.exportTranslatedCallback = exportTranslatedChapter;
       logic.shareCurrentImageCallback = share;
       logic.continuationIndexCallback ??= (_) {
         unawaited(syncReaderContinuationState(readingData, logic));
@@ -411,6 +416,7 @@ class ComicReadingPage extends StatelessWidget {
     }, dispose: (logic) {
       ImageTranslationService.instance
           .removeListener(logic.refreshTranslatedImages);
+      TranslationModels.availability.removeListener(logic.refreshTranslatedImages);
       ImageTranslationService.instance.clearQueue();
       //清除缓存并减小最大缓存
       BaseImageProvider.clearCache();
@@ -873,19 +879,114 @@ class ComicReadingPage extends StatelessWidget {
     shareImage(file);
   }
 
-  void saveCurrentImage() async {
-    var logic = StateController.find<ComicReadingPageLogic>();
-    int? index = logic.index - 1;
-    if (logic.readingMethod == ReadingMethod.topToBottomContinuously) {
-      index = await selectImage();
-    }
-    if (index == null) {
-      return;
-    }
+  bool get _readerMounted => _scaffoldKey.currentState?.mounted == true;
 
-    var file = await _getFileFromStream(
-        readingData.loadImage(logic.order, index, logic.urls[index]));
+  Future<void> saveCurrentImage({bool translatedOnly = false}) async {
+    if (!_readerMounted) return;
+    try {
+      final logic = StateController.find<ComicReadingPageLogic>();
+      final ep = logic.order;
+      final index = logic.isContinuousMode ? await selectImage() : logic.index - 1;
+      if (!_readerMounted || index == null || ep != logic.order ||
+          index < 0 || index >= logic.urls.length) {
+        return;
+      }
+      final url = logic.urls[index];
+      final name = _pageName(ep, index);
+      if (translatedOnly || !logic.showOriginalPages) {
+        final bytes = await _translationReader(ep)(index, url);
+        if (!_readerMounted) return;
+        if (bytes != null) {
+          await saveImageBytes(bytes, '${name}_translated.png',
+              subfolderName: readingData.title, confirmation: '已保存翻译后的图片');
+          return;
+        }
+        if (translatedOnly) {
+          showToast(message: '当前页暂无译图');
+          return;
+        }
+      }
+      final bytes = await _originalBytes(ep, index, url);
+      if (_readerMounted) {
+        await saveImageBytes(bytes, name,
+            subfolderName: readingData.title, confirmation: '已保存原图');
+      }
+    } catch (e) {
+      if (_readerMounted) showToast(message: '保存失败：$e');
+    }
+  }
 
-    saveImage(file, subfolderName: readingData.title);
+  String _pageName(int ep, int index) =>
+      'ch${ep.toString().padLeft(4, '0')}_p${(index + 1).toString().padLeft(4, '0')}';
+
+  Future<Uint8List> _originalBytes(int ep, int index, String url) async {
+    final done = await readingData.loadImage(ep, index, url)
+        .timeout(const Duration(minutes: 2)).firstWhere((e) => e.finished);
+    return done.data ?? await done.getFile().readAsBytes();
+  }
+
+  // Snapshot chapter and language pair before opening the folder picker.
+  Future<Uint8List?> Function(int, String) _translationReader(int ep) {
+    final data = readingData;
+    final eid = data.hasEp ? data.eps?.keys.elementAtOrNull(ep - 1) ?? '0' : '0';
+    final config = TranslationConfig.of(data.id, data.sourceKey);
+    final chapter = ImageTranslationService.chapterIdentity(
+      cid: data.id,
+      sourceKey: data.sourceKey,
+      eid: eid,
+      config: config,
+      comicTitle: data.title,
+      comicCover: data.historyCover,
+      chapterTitle: data.hasEp
+          ? data.eps?.values.elementAtOrNull(ep - 1) ?? data.title
+          : data.title,
+    );
+    return (index, url) => ImageTranslationService.instance.renderStoredPage(
+      ImageTranslationService.pageKeyInScope(chapter.scopePrefix, index + 1),
+      () => _originalBytes(ep, index, url),
+      config.mode,
+      chapter: chapter,
+      forExport: true,
+      legacyCacheKey: '${chapter.scopePrefix}${data.buildImageKey(ep, index, url)}',
+    );
+  }
+
+  Future<void> exportTranslatedChapter() async {
+    if (!_readerMounted) return;
+    final logic = StateController.findOrNull<ComicReadingPageLogic>();
+    if (logic == null || logic.exportingTranslations) return;
+    logic.exportingTranslations = true;
+    try {
+      final ep = logic.order;
+      final urls = List<String>.of(logic.urls);
+      if (urls.isEmpty) {
+        showToast(message: '本章暂无图片');
+        return;
+      }
+      final read = _translationReader(ep);
+      final directory = App.isDesktop ? await getDirectoryPath() : null;
+      if (!_readerMounted || (App.isDesktop && directory == null)) return;
+      var saved = 0, failed = 0;
+      Object? firstError;
+      for (var i = 0; i < urls.length && _readerMounted; i++) {
+        try {
+          final bytes = await read(i, urls[i]);
+          if (bytes == null) continue;
+          await exportTranslatedImage(directory, '${_pageName(ep, i)}_translated', bytes);
+          saved++;
+        } catch (e) {
+          firstError ??= e;
+          failed++;
+        }
+      }
+      if (!_readerMounted) return;
+      final skipped = urls.length - saved - failed;
+      showToast(message: '已保存 $saved 张译图，跳过 $skipped 张'
+          '${failed == 0 ? '' : '，失败 $failed 张：$firstError'}');
+    } catch (e) {
+      if (_readerMounted) showToast(message: '导出失败：$e');
+    } finally {
+      logic.exportingTranslations = false;
+    }
   }
 }

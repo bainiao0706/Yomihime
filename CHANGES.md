@@ -157,3 +157,45 @@ open-source projects, in accordance with **Apache License 2.0 §4(b)**,
   popover, update calendar, history & global search selection workflows,
   tracker/WebDAV/backup/privacy/advanced settings taxonomy, onboarding flow,
   and Komikku-style About page).
+
+---
+
+## 4. Yomihime v1.0.1 Summary of Changes
+
+### Frontend (`frontend_flutter/`)
+- Updated app version constant `kYomihimeVersion` to `1.0.1`.
+- Fixed AI image translation pipeline (`llm_translator.dart`,
+  `public_translator.dart`, `ort_ffi.dart`, `translation_models.dart`,
+  `translation_pipeline.dart`, `translation_service.dart`,
+  `translation_store.dart`, `translation_worker.dart`,
+  `pre_translation_tasks.dart`, `page_renderer.dart`,
+  `suwayomi_reading_data.dart`, reader refresh chain).
+- Added saving translated images (single page & batch export for current
+  chapter) in reader toolbar/context menu (`comic_reading_page.dart`,
+  `touch_control.dart`, `tool_bar.dart`, `save_image.dart`).
+- Added custom translation model settings (`translation_models_settings.dart`,
+  `translation_models.dart`): custom HuggingFace mirror, model architecture
+  details, copyable default URLs, per-file custom URL overrides, and local
+  `.onnx`/`.txt` import.
+- Fixed Windows/JDK 21 JVM proxy conflict causing `HTTP 502` /
+  `SSLHandshakeException` in `suwayomi_process.dart` by omitting
+  `-Djava.net.useSystemProxies=true` when passing explicit proxy flags.
+- Fixed download queue synchronization (`STOPPED`/`PAUSED` no longer remove
+  queued items; deterministic sort tie-breaking), fixed `查看队列` SnackBar
+  navigation (`_showEnqueuedSnack` with eagerly captured `NavigatorState` and
+  floating behavior), added indeterminate progress indicator at `0%`, and added
+  batch retry for failed downloads (`suwayomi_client.dart`, `suwayomi_page.dart`,
+  `suwayomi_more_pages.dart`).
+
+### Backend (`backend/`)
+- Fixed `keiyoushi-runtime-v1.6.3.jar` `VerifyError` in
+  `ConstructorRepairReader.kt` and added shared runtime module
+  install/init/unload lifecycle in `Extension.kt`.
+- Implemented `Bitmap.hasAlpha()` and `Bitmap.createScaledBitmap()` in
+  `AndroidCompat/src/main/java/android/graphics/Bitmap.java`.
+- Fixed `Bundle.getInt` `ClassCastException` warnings in `Extension.kt`.
+- Fixed extension download relative URLs, failed-response cleanup, temp-file
+  isolation, stale update metadata, and APK conversion fallback
+  (`ExtensionStoreService.kt`, `ExtensionsList.kt`, `Extension.kt`,
+  `ServerSetup.kt`).
+- Updated `JarConversionTest.kt` and added `ExtensionCompatibilityTest.kt`.

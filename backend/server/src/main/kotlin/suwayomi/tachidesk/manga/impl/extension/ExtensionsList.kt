@@ -204,11 +204,14 @@ object ExtensionsList {
                                     this[ExtensionTable.isObsolete] = false
                                 }
 
+                                if (foundExtension.versionCode <= extensionRecord[ExtensionTable.versionCode]) {
+                                    updateMap.remove(foundExtension.pkgName)
+                                }
                                 when {
                                     foundExtension.versionCode > extensionRecord[ExtensionTable.versionCode] -> {
                                         // there is an update
                                         this[ExtensionTable.hasUpdate] = true
-                                        updateMap.putIfAbsent(foundExtension.pkgName, foundExtension)
+                                        updateMap[foundExtension.pkgName] = foundExtension
                                     }
 
                                     foundExtension.versionCode < extensionRecord[ExtensionTable.versionCode] -> {

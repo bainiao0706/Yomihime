@@ -100,8 +100,11 @@ class _ReadingSettingsState extends State<ReadingSettings> {
         ),
       ),
     );
+    if (!mounted) return;
+    logic.stopAggressivePreload();
+    logic._requestedPages.clear();
     logic.refreshTranslatedImages();
-    if (mounted) setState(() {});
+    setState(() {});
   }
 
   void _updateImageEnhance(ComicReadingPageLogic logic) {

@@ -1424,7 +1424,10 @@ class SuwayomiClient {
     final queue = ((st['queue'] as List?) ?? const [])
         .map((e) => SuwayomiDownloadItem.fromJson(e as Map<String, dynamic>))
         .toList()
-      ..sort((a, b) => a.position.compareTo(b.position));
+      ..sort((a, b) {
+        final byPos = a.position.compareTo(b.position);
+        return byPos != 0 ? byPos : a.chapterId.compareTo(b.chapterId);
+      });
     return (st['state'] == 'STARTED', queue);
   }
 
@@ -1758,9 +1761,10 @@ class SuwayomiClient {
                       if (item.chapterId != 0) {
                         finishedIds.add(item.chapterId);
                       }
-                    } else if (type == 'DEQUEUED' || type == 'STOPPED') {
+                    } else if (type == 'DEQUEUED') {
                       items.remove(item.chapterId);
                     } else if (item.chapterId != 0) {
+                      // STOPPED / PAUSED keep the item in queue with QUEUED state.
                       items[item.chapterId] = item;
                     }
                   }
@@ -1769,7 +1773,12 @@ class SuwayomiClient {
                   onFinished?.call(finishedIds);
                 }
                 final sorted = items.values.toList()
-                  ..sort((a, b) => a.position.compareTo(b.position));
+                  ..sort((a, b) {
+                    final byPos = a.position.compareTo(b.position);
+                    return byPos != 0
+                        ? byPos
+                        : a.chapterId.compareTo(b.chapterId);
+                  });
                 if (!controller.isClosed) {
                   controller.add((delta['state'] == 'STARTED', sorted));
                 }

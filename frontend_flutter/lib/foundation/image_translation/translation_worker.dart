@@ -54,11 +54,12 @@ enum ModelCheckFailure {
 }
 
 class ModelCheckException implements Exception {
-  const ModelCheckException(this.failure, {this.classes = 0, this.entries = 0});
+  const ModelCheckException(this.failure, {this.classes = 0, this.entries = 0, this.detail});
 
   final ModelCheckFailure failure;
   final int classes;
   final int entries;
+  final String? detail;
 
   @override
   String toString() => 'ModelCheckException($failure, $classes, $entries)';
@@ -73,8 +74,8 @@ Future<void> checkRecognitionModel(String model, String dict, int height) {
     OrtOutput output;
     try {
       session = OrtFfiSession.open(model, intraOpThreads: 1);
-    } catch (_) {
-      throw const ModelCheckException(ModelCheckFailure.cannotRun);
+    } catch (e) {
+      throw ModelCheckException(ModelCheckFailure.cannotRun, detail: '$e');
     }
     try {
       output = session.run({
@@ -83,8 +84,8 @@ Future<void> checkRecognitionModel(String model, String dict, int height) {
           [1, 3, height, 160],
         ),
       }).values.first;
-    } catch (_) {
-      throw const ModelCheckException(ModelCheckFailure.cannotRun);
+    } catch (e) {
+      throw ModelCheckException(ModelCheckFailure.cannotRun, detail: '$e');
     } finally {
       session.close();
     }
@@ -111,8 +112,8 @@ Future<void> checkDetectionModel(String model) {
     OrtOutput output;
     try {
       session = OrtFfiSession.open(model, intraOpThreads: 1);
-    } catch (_) {
-      throw const ModelCheckException(ModelCheckFailure.cannotRun);
+    } catch (e) {
+      throw ModelCheckException(ModelCheckFailure.cannotRun, detail: '$e');
     }
     try {
       output = session.run({
@@ -121,8 +122,8 @@ Future<void> checkDetectionModel(String model) {
           const [1, 3, 64, 64],
         ),
       }).values.first;
-    } catch (_) {
-      throw const ModelCheckException(ModelCheckFailure.cannotRun);
+    } catch (e) {
+      throw ModelCheckException(ModelCheckFailure.cannotRun, detail: '$e');
     } finally {
       session.close();
     }
@@ -353,7 +354,10 @@ class TranslationWorker {
           paths: paths,
           intraThreads: intraThreads,
         )
-        .whenComplete(() => _isWarm = true);
+        .then((blocks) {
+          _isWarm = true;
+          return blocks;
+        });
   }
 
   _IsolateWorker _pickWorker(int poolSize) {
@@ -406,56 +410,66 @@ class TranslationWorker {
 class _IsolateWorker {
   Isolate? _isolate;
   SendPort? _sendPort;
-  Future<void>? _starting;
+  Completer<void>? _starting;
   ReceivePort? _receivePort;
   final _pending = <int, Completer<Object?>>{};
   int _nextId = 0;
 
-  int get pendingCount => _pending.length;
+  int _inFlight = 0;
+  int get pendingCount => _inFlight;
 
-  Future<void> _ensureStarted() async {
-    if (_sendPort != null) return;
-    if (_starting != null) return _starting;
-    var completer = Completer<void>();
-    _starting = completer.future;
-    var port = ReceivePort();
-    _receivePort = port;
+  Future<void> _ensureStarted() {
+    if (_sendPort != null) return Future.value();
+    if (_starting != null) return _starting!.future;
+    final ready = _starting = Completer<void>();
+    final port = _receivePort = ReceivePort();
     port.listen((message) {
+      if (_receivePort != port) return;
       if (message is SendPort) {
         _sendPort = message;
-        completer.complete();
+        _starting = null;
+        ready.complete();
       } else if (message is _WorkerResponse) {
-        var pending = _pending.remove(message.id);
+        final pending = _pending.remove(message.id);
         if (pending == null) return;
         if (message.error != null) {
           pending.completeError(Exception(message.error));
         } else {
           pending.complete(message.result);
         }
+      } else {
+        _fail(StateError('OCR 工作进程退出：${message ?? "无响应"}'));
       }
     });
-    try {
-      _isolate = await Isolate.spawn(
-        _workerMain,
-        port.sendPort,
-        debugName: 'imageTranslationWorker',
-      );
-    } catch (e) {
-      _starting = null;
-      completer.completeError(e);
-      rethrow;
-    }
-    await completer.future;
-    _starting = null;
+    unawaited(Isolate.spawn(
+      _workerMain, port.sendPort,
+      onExit: port.sendPort, onError: port.sendPort,
+      debugName: 'imageTranslationWorker',
+    ).then<void>((worker) {
+      if (_receivePort == port) {
+        _isolate = worker;
+      } else {
+        worker.kill();
+      }
+    }, onError: (Object e) {
+      if (_receivePort == port) _fail(e);
+    }));
+    return ready.future;
   }
 
   Future<T> _request<T>(Object Function(int id) build) async {
-    await _ensureStarted();
-    var id = _nextId++;
-    var completer = Completer<Object?>();
-    _pending[id] = completer;
-    _sendPort!.send(build(id));
-    return await completer.future as T;
+    _inFlight++;
+    final id = _nextId++;
+    try {
+      await _ensureStarted();
+      final completer = Completer<Object?>();
+      _pending[id] = completer;
+      _sendPort!.send(build(id));
+      return await completer.future as T;
+    } finally {
+      _pending.remove(id);
+      _inFlight--;
+    }
   }
 
   Future<List<OcrBlock>> ocrPage(
@@ -482,14 +496,21 @@ class _IsolateWorker {
   }
 
   void dispose() {
-    _isolate?.kill(priority: Isolate.immediate);
+    // Let the isolate close native sessions after the current inference.
+    _sendPort?.send(null);
+    _fail(StateError('OCR 工作进程已关闭'), kill: _sendPort == null);
+  }
+
+  void _fail(Object error, {bool kill = true}) {
+    if (kill) _isolate?.kill();
+    _starting?.completeError(error);
     _isolate = null;
     _sendPort = null;
     _starting = null;
     _receivePort?.close();
     _receivePort = null;
     for (var pending in _pending.values) {
-      pending.completeError(Exception('Translation worker disposed'));
+      pending.completeError(error);
     }
     _pending.clear();
   }
@@ -511,6 +532,9 @@ void _workerMain(SendPort mainPort) {
       } catch (e, s) {
         mainPort.send(_WorkerResponse(message.id, null, '$e\n$s'));
       }
+    } else if (message == null) {
+      state.release();
+      port.close();
     } else if (message is _ReleaseRequest) {
       state.release();
     }
@@ -535,6 +559,7 @@ class _WorkerState {
       session.close();
     }
     _sessions.clear();
+    _charsets.clear();
     _jaVocab = null;
   }
 
@@ -543,6 +568,10 @@ class _WorkerState {
   // -------------------------------------------------------------------------
 
   List<OcrBlock> ocrPage(_OcrPageRequest req) {
+    if (req.paths.engines.isEmpty &&
+        !(req.sourceLang == 'auto' && req.paths.jaEncoder != null)) {
+      throw StateError('缺少 OCR 模型：${req.sourceLang}');
+    }
     _intraThreads = req.intraThreads;
     var image = RgbaImage(
       req.width,
@@ -721,6 +750,9 @@ class _WorkerState {
           })
           .values
           .first;
+      if (output.data.length != input.width * input.height) {
+        throw FormatException('文字检测模型输出尺寸不匹配：${output.shape}');
+      }
       var tileBoxes = _detPostprocess(
         output.data,
         input.width,

@@ -10,9 +10,10 @@ package suwayomi.tachidesk.manga.impl.extension
 import android.app.Application
 import android.content.Context
 import android.content.pm.PackageInfo
-import android.net.Uri
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.network.NetworkHelper
+import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.SourceFactory
 import eu.kanade.tachiyomi.source.local.LocalSource
@@ -22,6 +23,7 @@ import kotlinx.coroutines.sync.withLock
 import net.dongliu.apk.parser.ApkFile
 import net.dongliu.apk.parser.bean.Icon
 import okhttp3.CacheControl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.apache.commons.compress.archivers.zip.ZipFile
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.and
@@ -77,7 +79,6 @@ import kotlin.io.path.Path
 import kotlin.io.path.absolutePathString
 import kotlin.io.path.copyTo
 import kotlin.io.path.createDirectories
-import kotlin.io.path.createParentDirectories
 import kotlin.io.path.deleteIfExists
 import kotlin.io.path.div
 import kotlin.io.path.exists
@@ -90,14 +91,28 @@ object Extension {
     private val logger = KotlinLogging.logger {}
     private val applicationDirs: ApplicationDirs by injectLazy()
     private val changes = Mutex()
+    private const val RUNTIME_PACKAGE = "keiyoushi.runtime"
+    private const val RUNTIME_FACTORY = "keiyoushi.runtime.host.RuntimeFactory"
+    private const val RUNTIME_REGISTRY = "keiyoushi.runtime.v1"
 
-    private suspend fun fetchExtensionFile(url: String): Path {
-        val name = Uri.parse(url).lastPathSegment!!
-        val savePath = Path(applicationDirs.tempRoot) / "extensions" / name
-        // download jar file
-        downloadExtension(url, savePath)
-
-        return savePath
+    // This factory registers modules in System properties and deliberately exposes no manga sources.
+    // Normal lazy loading by source ID can therefore never initialize it after a restart.
+    internal suspend fun loadInstalledRuntime() {
+        val name = transaction {
+            ExtensionTable.select(ExtensionTable.apkName)
+                .where {
+                    (ExtensionTable.pkgName eq RUNTIME_PACKAGE) and
+                        (ExtensionTable.classFQName eq RUNTIME_FACTORY) and (ExtensionTable.isInstalled eq true)
+                }.firstOrNull()?.get(ExtensionTable.apkName)
+        } ?: return
+        try {
+            PackageTools.loadExtensionSources(getJarPath(name), RUNTIME_FACTORY)
+        } catch (e: Exception) {
+            if (e is kotlin.coroutines.cancellation.CancellationException) throw e
+            logger.warn(e) { "Could not initialize $RUNTIME_PACKAGE" }
+        } catch (e: LinkageError) {
+            logger.warn(e) { "Incompatible $RUNTIME_PACKAGE" }
+        }
     }
 
     suspend fun installExtension(
@@ -112,47 +127,47 @@ object Extension {
                     .where { ExtensionTable.pkgName eq pkgName }
                     .firstOrNull()
             } ?: throw NullPointerException("Could not find extension for $pkgName")
-        val jarUrl = extension[ExtensionTable.jarUrl]
-        val apkUrl = extension[ExtensionTable.apkUrl]
+        val jarUrl = extension[ExtensionTable.jarUrl]?.takeIf { it.isNotBlank() }
+        val apkUrl = extension[ExtensionTable.apkUrl]?.takeIf { it.isNotBlank() }
 
-        return when {
-            jarUrl != null -> {
-                installExtension(isUpdate = isUpdate) {
-                    val jar = fetchExtensionFile(jarUrl)
-                    val manifest = extractAndParseAndroidManifest(jar)
-                    ExtensionPackage.Jar(jar, manifest)
-                }
-            }
+        suspend fun fetch(url: String) = network.client.newCall(GET(url, cache = CacheControl.FORCE_NETWORK)).awaitSuccess()
 
-            apkUrl != null -> {
-                installExtension(isUpdate = isUpdate) {
-                    val apk = fetchExtensionFile(apkUrl)
-                    val packageInfo = getPackageInfo(apk)
-                    ExtensionPackage.Apk(apk, packageInfo)
-                }
+        val jarResponse = jarUrl?.let {
+            try {
+                fetch(it)
+            } catch (error: HttpException) {
+                if (apkUrl == null || (error.code != 404 && error.code != 410)) throw error
+                logger.debug { "JAR unavailable for $pkgName, converting APK instead" }
+                null
             }
-
-            else -> {
-                throw NullPointerException("Could not find extension url for $pkgName")
-            }
+        }
+        val downloadUrl = if (jarResponse != null) checkNotNull(jarUrl) else requireNotNull(apkUrl) { "Missing extension URL for $pkgName" }
+        return (jarResponse ?: fetch(downloadUrl)).use { response ->
+            val suffix = if (jarResponse == null) ".apk" else ".jar"
+            val name = downloadUrl.toHttpUrl().pathSegments.last()
+                .takeIf { it.endsWith(suffix, ignoreCase = true) && ExtensionJar.isFileName(it) }
+                ?: "$pkgName$suffix"
+            installStream(response.body.byteStream(), name, expectedPackage = pkgName, isUpdate = isUpdate) { it.pkgName }
         }
     }
 
     suspend fun installExternalExtension(
         inputStream: InputStream,
         extensionName: String,
-    ): String = installUpload(inputStream, extensionName) { it.pkgName }
+    ): String = installStream(inputStream, extensionName) { it.pkgName }
 
     internal suspend fun <T> convertAndInstallApkAsJar(
         inputStream: InputStream,
         extensionName: String,
         result: (InstalledJar) -> T,
-    ): T = installUpload(inputStream, extensionName, apkOnly = true, result = result)
+    ): T = installStream(inputStream, extensionName, apkOnly = true, result = result)
 
-    private suspend fun <T> installUpload(
+    private suspend fun <T> installStream(
         inputStream: InputStream,
         extensionName: String,
         apkOnly: Boolean = false,
+        expectedPackage: String? = null,
+        isUpdate: Boolean = false,
         result: (InstalledJar) -> T,
     ): T = inputStream.use { input ->
         val isApk = extensionName.endsWith(".apk", ignoreCase = true)
@@ -168,7 +183,10 @@ object Extension {
             } else {
                 ExtensionPackage.Jar(file, extractAndParseAndroidManifest(file))
             }
-            changes.withLock { result(installLocked(pkg, isExternal = true, isUpdate = false)) }
+            require(expectedPackage == null || pkg.metadata.packageName == expectedPackage) {
+                "Downloaded package does not match $expectedPackage"
+            }
+            changes.withLock { result(installLocked(pkg, isExternal = expectedPackage == null, isUpdate = isUpdate)) }
         } finally {
             file.deleteIfExists()
             dir.deleteIfExists()
@@ -237,7 +255,11 @@ object Extension {
             override fun getString(key: String): String? = bundle.getString(key)
 
             override fun getInt(key: String): Int =
-                bundle.getInt(key).takeUnless { it == 0 } ?: bundle.getString(key)?.toIntOrNull() ?: 0
+                when (val value = bundle.get(key)) {
+                    is Int -> value
+                    is String -> value.toIntOrNull() ?: 0
+                    else -> 0
+                }
         }
 
         class FromManifest(
@@ -308,7 +330,16 @@ object Extension {
     }
 
     private fun release(jarPath: Path) {
-        PackageTools.jarLoaderMap.remove(jarPath.absolutePathString())?.close()
+        val loader = PackageTools.jarLoaderMap.remove(jarPath.absolutePathString()) ?: return
+        val properties = System.getProperties()
+        synchronized(properties) {
+            val registry = properties[RUNTIME_REGISTRY] as? Map<*, *>
+            val entries = registry?.get("entries") as? Map<*, *>
+            if (entries?.values?.any { it?.javaClass?.classLoader === loader } == true) {
+                properties.remove(RUNTIME_REGISTRY)
+            }
+        }
+        loader.close()
     }
 
     private fun unload(
@@ -319,18 +350,6 @@ object Extension {
         val apkName = extension[ExtensionTable.apkName] ?: throw NullPointerException("Missing $pkgName apkName")
 
         unload(apkName, sources)
-    }
-
-    private suspend fun installExtension(
-        isUpdate: Boolean,
-        fetchPackage: suspend () -> ExtensionPackage,
-    ): String = changes.withLock {
-        val pkg = fetchPackage()
-        try {
-            installLocked(pkg, isExternal = false, isUpdate = isUpdate).pkgName
-        } finally {
-            pkg.file.deleteIfExists()
-        }
     }
 
     private suspend fun installLocked(
@@ -417,7 +436,9 @@ object Extension {
                 val installed = try {
                     moveReplacing(staged, jar)
                     val loadedSources = sources(loadSources(jar, className))
-                    require(loadedSources.isNotEmpty()) { "Extension did not load any sources" }
+                    require(loadedSources.isNotEmpty() || (pkgName == RUNTIME_PACKAGE && className == RUNTIME_FACTORY)) {
+                        "Extension did not load any sources"
+                    }
                     dbSuspendTransaction {
                         setupJar(
                             httpSources = loadedSources,
@@ -606,24 +627,6 @@ object Extension {
         }
 
     private val network: NetworkHelper by injectLazy()
-
-    private suspend fun downloadExtension(
-        url: String,
-        savePath: Path,
-    ) {
-        val response =
-            network.client
-                .newCall(
-                    GET(url, cache = CacheControl.FORCE_NETWORK),
-                ).await()
-
-        savePath.createParentDirectories()
-        response.body.byteStream().use {
-            savePath.outputStream().buffered().use { out ->
-                it.copyTo(out)
-            }
-        }
-    }
 
     private val filesToDeleteOnStartup = ConcurrentHashMap.newKeySet<String>()
     private val preferences = Injekt.get<Application>().getSharedPreferences(Extension.javaClass.name, Context.MODE_PRIVATE)

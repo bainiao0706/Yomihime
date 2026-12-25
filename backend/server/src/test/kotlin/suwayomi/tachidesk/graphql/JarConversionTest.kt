@@ -1,5 +1,6 @@
 package suwayomi.tachidesk.graphql
 
+import com.googlecode.d2j.Field
 import com.googlecode.d2j.Method
 import com.googlecode.d2j.dex.writer.DexFileWriter
 import com.googlecode.d2j.reader.Op
@@ -213,6 +214,42 @@ internal object SyntheticExtensionApk {
 }
 
 class JarConversionTest : ApplicationTest() {
+    @Test
+    fun repairsRangeConstructorWithStaticArgument(@TempDir tempDir: Path) {
+        val writer = DexFileWriter()
+        val child = "LExampleReference;"
+        val parent = "Lkotlin/jvm/internal/FunctionReferenceImpl;"
+        writer.visit(Opcodes.ACC_PUBLIC, child, parent, emptyArray()).visitEnd()
+        val factory = writer.visit(Opcodes.ACC_PUBLIC, "LExampleFactory;", "Ljava/lang/Object;", emptyArray())
+        factory.visitMethod(Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC, Method("LExampleFactory;", "make", emptyArray(), child)).apply {
+            visitCode().apply {
+                visitRegister(7)
+                visitTypeStmt(Op.NEW_INSTANCE, 0, 0, child)
+                visitFieldStmt(Op.SGET_OBJECT, 2, 0, Field("Ljava/lang/Boolean;", "TRUE", "Ljava/lang/Boolean;"))
+                visitConstStmt(Op.CONST_CLASS, 3, com.googlecode.d2j.DexType("Ljava/lang/Boolean;"))
+                visitConstStmt(Op.CONST_STRING, 4, "booleanValue")
+                visitConstStmt(Op.CONST_STRING, 5, "booleanValue()Z")
+                visitConstStmt(Op.CONST_4, 6, 0)
+                visitConstStmt(Op.CONST_4, 1, 0)
+                val params = arrayOf("I", "Ljava/lang/Object;", "Ljava/lang/Class;", "Ljava/lang/String;", "Ljava/lang/String;", "I")
+                visitMethodStmt(Op.INVOKE_DIRECT_RANGE, IntArray(7) { it }, Method(parent, "<init>", params, "V"))
+                visitStmt1R(Op.RETURN_OBJECT, 0)
+                visitEnd()
+            }
+            visitEnd()
+        }
+        factory.visitEnd()
+        writer.visitEnd()
+        val dex = tempDir / "example.dex"
+        val jar = tempDir / "example.jar"
+        dex.writeBytes(writer.toByteArray())
+        PackageTools.dex2jar(dex, jar)
+        java.net.URLClassLoader(arrayOf(jar.toUri().toURL()), javaClass.classLoader).use { loader ->
+            val ref = loader.loadClass("ExampleFactory").getMethod("make").invoke(null)
+            assertEquals("ExampleReference", ref.javaClass.name)
+        }
+    }
+
     @Test
     fun syntheticApkConvertsToStandardRunnableJarWithConstructorRepair(
         @TempDir tempDir: Path,

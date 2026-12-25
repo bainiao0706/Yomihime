@@ -41,6 +41,42 @@ void _showSafeSnack(BuildContext context, String msg) {
   }
 }
 
+void _showEnqueuedSnack(BuildContext context, String msg) {
+  if (!context.mounted) return;
+  final messenger = ScaffoldMessenger.maybeOf(context);
+  if (messenger == null) return;
+  // Capture NavigatorState eagerly: SnackBarAction can fire after the source
+  // widget rebuilds or pops, making Navigator.of(context) unsafe/no-op.
+  final capturedNavigator = Navigator.maybeOf(context);
+  var navigated = false;
+  messenger.hideCurrentSnackBar();
+  messenger.showSnackBar(
+    SnackBar(
+      behavior: SnackBarBehavior.floating,
+      duration: const Duration(seconds: 4),
+      content: Text(msg),
+      action: SnackBarAction(
+        label: '查看队列',
+        onPressed: () {
+          if (navigated) return;
+          navigated = true;
+          messenger.hideCurrentSnackBar();
+          final navigator = (capturedNavigator != null &&
+                  capturedNavigator.mounted)
+              ? capturedNavigator
+              : (App.mainNavigatorKey?.currentState ??
+                  App.navigatorKey.currentState);
+          navigator?.push(
+            MaterialPageRoute(
+              builder: (_) => const SuwayomiDownloadQueuePage(),
+            ),
+          );
+        },
+      ),
+    ),
+  );
+}
+
 Future<void> _showBrowseMangaContextMenu({
   required BuildContext context,
   required SuwayomiService service,
@@ -2830,7 +2866,7 @@ class _SuwayomiPageState extends State<SuwayomiPage>
             _showSnack('已删除本地下载：${ch.name}');
           } else {
             await service.enqueueDownloads([ch.id]);
-            _showSnack('已加入下载队列：${ch.name}');
+            if (mounted) _showEnqueuedSnack(context, '已加入下载队列：${ch.name}');
           }
         } catch (e) {
           _showSnack(ch.isDownloaded ? '删除失败：$e' : '加入下载失败：$e');
@@ -3672,7 +3708,10 @@ class _SuwayomiPageState extends State<SuwayomiPage>
                           : () async {
                               try {
                                 await service.enqueueDownloads([ch.id]);
-                                _showSnack('已加入下载队列：${ch.name}');
+                                if (mounted) {
+                                  _showEnqueuedSnack(
+                                      context, '已加入下载队列：${ch.name}');
+                                }
                               } catch (e) {
                                 _showSnack('加入下载失败：$e');
                               }
@@ -6951,22 +6990,11 @@ class _SuwayomiMangaDetailPageState extends State<SuwayomiMangaDetailPage> {
     try {
       await service.enqueueDownloads(targets.map((e) => e.id).toList());
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            targets.length == 1
-                ? '已加入下载队列：${targets.first.name}'
-                : '已将 ${targets.length} 话加入下载队列',
-          ),
-          action: SnackBarAction(
-            label: '查看队列',
-            onPressed: () => Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) => const SuwayomiDownloadQueuePage(),
-              ),
-            ),
-          ),
-        ),
+      _showEnqueuedSnack(
+        context,
+        targets.length == 1
+            ? '已加入下载队列：${targets.first.name}'
+            : '已将 ${targets.length} 话加入下载队列',
       );
     } catch (e) {
       if (!mounted) return;

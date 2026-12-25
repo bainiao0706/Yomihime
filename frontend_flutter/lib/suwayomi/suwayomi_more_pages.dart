@@ -848,6 +848,10 @@ class _SuwayomiDownloadQueuePageState
   @override
   Widget build(BuildContext context) {
     final queue = _visibleQueue;
+    final errorIds = queue
+        .where((item) => item.state.toUpperCase() == 'ERROR')
+        .map((item) => item.chapterId)
+        .toList();
     final running = service.downloaderRunning;
     final enabled = service.status.connected && !busy;
     final colors = Theme.of(context).colorScheme;
@@ -935,6 +939,21 @@ class _SuwayomiDownloadQueuePageState
                                   ),
                                   label: Text(running ? '暂停' : '开始'),
                                 ),
+                                if (errorIds.isNotEmpty)
+                                  OutlinedButton.icon(
+                                    onPressed: enabled
+                                        ? () => run(
+                                              '重试失败',
+                                              () => service
+                                                  .enqueueDownloads(errorIds),
+                                            )
+                                        : null,
+                                    icon: const Icon(
+                                      Icons.refresh,
+                                      size: 18,
+                                    ),
+                                    label: Text('重试失败 (${errorIds.length})'),
+                                  ),
                                 OutlinedButton.icon(
                                   onPressed: enabled && queue.isNotEmpty
                                       ? () => run('清空失败', () async {
@@ -1130,7 +1149,10 @@ class _SuwayomiDownloadQueuePageState
                                           borderRadius:
                                               BorderRadius.circular(999),
                                           child: LinearProgressIndicator(
-                                            value: progress,
+                                            value: state == 'DOWNLOADING' &&
+                                                    progress <= 0
+                                                ? null
+                                                : progress,
                                             minHeight: 6,
                                             color: state == 'ERROR'
                                                 ? colors.error

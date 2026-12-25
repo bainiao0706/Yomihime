@@ -103,6 +103,8 @@ abstract class ReadingData {
         config,
         ImageTranslationService.instance
             .isTranslated(translationKey, config.mode),
+        ready: ImageTranslationService.isReadyForLang(config.sourceLang),
+        generation: ImageTranslationService.instance.cacheGeneration,
         translationRevision:
             ImageTranslationService.instance.revisionOf(translationKey),
         comicTitle: title,

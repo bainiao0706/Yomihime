@@ -98,6 +98,7 @@ class OrtRuntime {
   static const _iSessionGetOutputName = 37;
   static const _iCreateTensorWithDataAsOrtValue = 49;
   static const _iGetTensorMutableData = 51;
+  static const _iGetTensorElementType = 60;
   static const _iGetDimensionsCount = 61;
   static const _iGetDimensions = 62;
   static const _iGetTensorShapeElementCount = 64;
@@ -314,6 +315,11 @@ class OrtFfiSession {
         OrtRuntime._iSessionGetOutputName,
       );
       return OrtFfiSession._(rt, session, inputNames, outputNames);
+    } catch (e) {
+      if (sessionOut.value != nullptr) {
+        rt._releaser(OrtRuntime._iReleaseSession)(sessionOut.value);
+      }
+      throw StateError('ONNX 模型加载失败：$modelPath，$e');
     } finally {
       if (options != null) {
         rt._releaser(OrtRuntime._iReleaseSessionOptions)(options);
@@ -601,6 +607,19 @@ class OrtFfiSession {
       rt._check(getInfo(value, infoOut));
       info = infoOut.value;
 
+      // Both output readers below access native memory as float32.
+      final type = calloc<Int32>();
+      try {
+        final getType = rt._api[OrtRuntime._iGetTensorElementType]
+            .cast<NativeFunction<Pointer<Void> Function(Pointer<Void>, Pointer<Int32>)>>()
+            .asFunction<Pointer<Void> Function(Pointer<Void>, Pointer<Int32>)>();
+        rt._check(getType(info, type));
+        if (type.value != OrtRuntime.typeFloat32) {
+          throw FormatException('OCR 模型输出应为 float32，实际类型为 ${type.value}');
+        }
+      } finally {
+        calloc.free(type);
+      }
       var dimCountOut = calloc<Size>();
       var elementCountOut = calloc<Size>();
       try {
@@ -610,6 +629,7 @@ class OrtFfiSession {
             >()
             .asFunction<Pointer<Void> Function(Pointer<Void>, Pointer<Size>)>();
         rt._check(getDimCount(info, dimCountOut));
+        if (dimCountOut.value == 0) throw const FormatException('OCR 模型输出缺少维度');
         var dims = calloc<Int64>(dimCountOut.value);
         try {
           var getDims = rt._api[OrtRuntime._iGetDimensions]
@@ -631,6 +651,9 @@ class OrtFfiSession {
               >()
               .asFunction<Pointer<Void> Function(Pointer<Void>, Pointer<Size>)>();
           rt._check(getElementCount(info, elementCountOut));
+          if (elementCountOut.value == 0 || shape.any((n) => n <= 0)) {
+            throw FormatException('OCR 模型输出维度无效：$shape');
+          }
           return (shape, elementCountOut.value);
         } finally {
           calloc.free(dims);

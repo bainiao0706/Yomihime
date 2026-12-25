@@ -1101,7 +1101,7 @@ class TranslationStore with ChangeNotifier {
       final page = _pages[cacheKey];
       if (page == null) return null;
       var data = jsonDecode(page.regions as String);
-      if (data is! List) return const [];
+      if (data is! List) throw const FormatException('译文缓存格式错误');
       return [
         for (var item in data)
           TranslatedRegion.fromJson(Map<String, dynamic>.from(item)),

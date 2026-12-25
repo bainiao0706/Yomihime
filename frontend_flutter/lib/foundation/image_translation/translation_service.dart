@@ -102,6 +102,8 @@ class ImageTranslationService with ChangeNotifier {
   // Flutter's memory image cache outlives a reader route.
   final _pageRevisions = <String, int>{};
 
+  int _cacheGeneration = 0;
+  int get cacheGeneration => _cacheGeneration;
   int revisionOf(String? cacheKey) => _pageRevisions[cacheKey] ?? 0;
 
   /// The done/failed markers describe a *rendered* image, so they key on the
@@ -128,8 +130,22 @@ class ImageTranslationService with ChangeNotifier {
     return _completed.contains(renderedKey(cacheKey, mode));
   }
 
-  void markTranslated(String cacheKey, InpaintMode mode) =>
-      _completed.add(renderedKey(cacheKey, mode));
+  void markTranslated(String cacheKey, InpaintMode mode) {
+    final key = renderedKey(cacheKey, mode);
+    _failures.remove(key);
+    _errors.remove(key);
+    _noContent.remove(cacheKey);
+    if (_completed.add(key)) notifyListeners();
+  }
+
+  void reportRenderFailure(String cacheKey, InpaintMode mode, Object error) {
+    final key = renderedKey(cacheKey, mode);
+    _completed.remove(key);
+    _failures[key] = DateTime.now();
+    _errors[key] = _briefError(error);
+    Log.error('Image Translation', '译图渲染失败：$error');
+    notifyListeners();
+  }
 
   /// Current per-page translation state, for the reader status badge.
   PageTranslationStatus statusOf(String cacheKey, InpaintMode mode) {
@@ -157,6 +173,7 @@ class ImageTranslationService with ChangeNotifier {
   /// immediately instead of waiting out [_failureRetryDelay].
   void clearFailure(String cacheKey, InpaintMode mode) {
     var renderKey = renderedKey(cacheKey, mode);
+    _pageRevisions[cacheKey] = revisionOf(cacheKey) + 1;
     _failures.remove(renderKey);
     _errors.remove(renderKey);
   }
@@ -296,7 +313,7 @@ class ImageTranslationService with ChangeNotifier {
     String chapterTitle = '',
   }) {
     return TranslationChapterIdentity(
-      scopePrefix: chapterScopePrefix(sourceKey, cid, eid),
+      scopePrefix: '${config.cachePrefix}$sourceKey@$cid@$eid@',
       sourceKey: sourceKey ?? localTranslationSourceKey,
       comicId: cid,
       chapterId: eid,
@@ -332,8 +349,10 @@ class ImageTranslationService with ChangeNotifier {
     String eid,
     int page,
   ) {
-    return '${chapterScopePrefix(sourceKey, cid, eid)}p$page@';
+    return pageKeyInScope(chapterScopePrefix(sourceKey, cid, eid), page);
   }
+
+  static String pageKeyInScope(String prefix, int page) => '${prefix}p$page@';
 
   /// The key a page was stored under before [cacheKeyFor] switched to the page
   /// ordinal. Passed alongside the current key when reading so an existing
@@ -369,6 +388,8 @@ class ImageTranslationService with ChangeNotifier {
     _completed.removeWhere((k) => k.startsWith(scopePrefix));
     _noContent.removeWhere((k) => k.startsWith(scopePrefix));
     _failures.removeWhere((k, _) => k.startsWith(scopePrefix));
+    _errors.removeWhere((k, _) => k.startsWith(scopePrefix));
+    _cacheGeneration++;
     return removed;
   }
 
@@ -395,6 +416,8 @@ class ImageTranslationService with ChangeNotifier {
     _completed.clear();
     _noContent.clear();
     _failures.clear();
+    _errors.clear();
+    _cacheGeneration++;
     notifyListeners();
     return removed;
   }
@@ -462,32 +485,45 @@ class ImageTranslationService with ChangeNotifier {
   /// a translation; a page missing from the store stays untranslated here.
   Future<Uint8List?> renderStoredPage(
     String cacheKey,
-    Uint8List imageBytes,
+    Future<Uint8List> Function() loadOriginal,
     InpaintMode mode, {
     required TranslationChapterIdentity chapter,
     String? legacyCacheKey,
+    bool forExport = false,
   }) async {
-    TranslationStore().recordExistingChapter(chapter);
-    var renderKey = renderedKey(cacheKey, mode);
-    var cachedPath = await CacheManager().findCache(renderKey);
-    if (cachedPath != null) {
-      _completed.add(renderKey);
-      return await File(cachedPath).readAsBytes();
+    final renderKey = renderedKey(cacheKey, mode);
+    final cached = await findTranslated(cacheKey, mode);
+    if (cached != null) {
+      try {
+        final bytes = await cached.readAsBytes();
+        if (bytes.isNotEmpty) {
+          if (!forExport) markTranslated(cacheKey, mode);
+          return bytes;
+        }
+        await CacheManager().delete(renderKey);
+      } on PathNotFoundException {
+        // The cache entry was evicted between lookup and read.
+      }
     }
+    if (!forExport) _completed.remove(renderKey);
     var regions = _storedRegions(cacheKey, legacyCacheKey);
     if (regions == null) {
       // Never translated on any device that synced here; show the original.
       return null;
     }
+    if (!forExport) TranslationStore().recordExistingChapter(chapter);
     if (regions.isEmpty) {
       // Stored "no translatable text" result; nothing to render.
-      _noContent.add(cacheKey);
+      if (!forExport) _noContent.add(cacheKey);
       return null;
     }
     var pipeline = _pipeline ??= PageTranslationPipeline();
-    var rendered = await pipeline.renderPage(imageBytes, regions, mode: mode);
+    final rendered = await pipeline.renderPage(
+      await loadOriginal(), regions, mode: mode,
+    );
+    if (forExport) return rendered;
     await CacheManager().writeCache(renderKey, rendered, _imageCacheDuration);
-    _completed.add(renderKey);
+    markTranslated(cacheKey, mode);
     return rendered;
   }
 
@@ -520,7 +556,7 @@ class ImageTranslationService with ChangeNotifier {
     if (outcome == _TranslateOutcome.noContent) {
       return false;
     }
-    _completed.add(renderedKey(cacheKey, config.mode));
+    markTranslated(cacheKey, config.mode);
     return true;
   }
 
@@ -702,7 +738,7 @@ class ImageTranslationService with ChangeNotifier {
       try {
         var renderKey = renderedKey(p.cacheKey, config.mode);
         if (await CacheManager().findCache(renderKey) != null) {
-          _completed.add(renderKey);
+          markTranslated(p.cacheKey, config.mode);
           success[i] = true;
           settled[i] = true;
           continue;
@@ -822,7 +858,7 @@ class ImageTranslationService with ChangeNotifier {
           rendered,
           _imageCacheDuration,
         );
-        _completed.add(renderKey);
+        markTranslated(p.cacheKey, config.mode);
         success[i] = true;
       } catch (e, s) {
         Log.warning('Image Translation', 'Batch render failed: $e\n$s');
@@ -867,7 +903,9 @@ class ImageTranslationService with ChangeNotifier {
       }
       _failures.remove(renderKey);
     }
-    var existing = _queue.where((t) => t.cacheKey == cacheKey).firstOrNull;
+    final existing = _queue
+        .where((t) => t.cacheKey == cacheKey && t.config.mode == config.mode)
+        .firstOrNull;
     if (existing != null) {
       existing.listeners.add(onTranslated);
       return;
@@ -880,6 +918,7 @@ class ImageTranslationService with ChangeNotifier {
         return;
       }
       _queue.remove(oldest);
+      _pageRevisions[oldest.cacheKey] = revisionOf(oldest.cacheKey) + 1;
     }
     _queue.add(
       _TranslationTask(
@@ -894,11 +933,15 @@ class ImageTranslationService with ChangeNotifier {
     );
     _releaseTimer?.cancel();
     _pump();
+    if (_queue.length < _maxQueueLength) notifyListeners();
   }
 
   void _pump() {
     while (_active.length < _maxConcurrent) {
-      var next = _queue.where((t) => !_active.contains(t)).firstOrNull;
+      // Different render modes share one text result. Let the first request
+      // finish before starting another mode for the same page.
+      final next = _queue.where((t) =>
+          !_active.any((active) => active.cacheKey == t.cacheKey)).firstOrNull;
       if (next == null) break;
       _active.add(next);
       unawaited(_process(next));
@@ -913,7 +956,9 @@ class ImageTranslationService with ChangeNotifier {
       // drop it rather than paying for a translation nothing will read.
       var current = TranslationConfig.of(task.cid, task.sourceKey);
       if (!task.cacheKey.startsWith(current.cachePrefix) ||
-          current.mode != task.config.mode) {
+          current.mode != task.config.mode ||
+          !isEnabledForComic(task.cid, task.sourceKey ?? localTranslationSourceKey)) {
+        _pageRevisions[task.cacheKey] = revisionOf(task.cacheKey) + 1;
         return;
       }
       var outcome = await _translateToCache(
@@ -936,12 +981,11 @@ class ImageTranslationService with ChangeNotifier {
       _failures[renderKey] = DateTime.now();
       _errors[renderKey] = _briefError(e);
       Log.error('Image Translation', 'Failed to translate page: $e\n$s');
-      // Let the reader surface a failure badge instead of silently showing the
-      // untranslated page forever.
-      notifyListeners();
     } finally {
       _queue.remove(task);
       _active.remove(task);
+      // The active marker takes precedence over failure in statusOf.
+      if (_failures.containsKey(renderKey)) notifyListeners();
       if (_queue.isEmpty && _active.isEmpty) {
         _scheduleRelease();
       } else {
@@ -974,7 +1018,9 @@ class ImageTranslationService with ChangeNotifier {
     if (config.sourceLang != 'auto') {
       return config.sourceLang;
     }
-    return _langLocks[comicKey] ?? 'auto';
+    final locked = _langLocks[comicKey];
+    return locked != null && TranslationModels.isReadyFor(locked)
+        ? locked : 'auto';
   }
 
   void _updateLanguageLock(
@@ -1229,7 +1275,9 @@ class ImageTranslationService with ChangeNotifier {
     for (var listener in task.listeners) {
       try {
         listener();
-      } catch (_) {}
+      } catch (e) {
+        Log.warning('Image Translation', '图片缓存刷新失败：$e');
+      }
     }
     notifyListeners();
   }
@@ -1251,7 +1299,11 @@ class ImageTranslationService with ChangeNotifier {
 
   /// Drops queued-but-not-started work (e.g. when leaving the reader).
   void clearQueue() {
-    _queue.removeWhere((task) => !_active.contains(task));
+    _queue.removeWhere((task) {
+      if (_active.contains(task)) return false;
+      _pageRevisions[task.cacheKey] = revisionOf(task.cacheKey) + 1;
+      return true;
+    });
     if (_queue.isEmpty && _active.isEmpty) {
       _scheduleRelease();
     }

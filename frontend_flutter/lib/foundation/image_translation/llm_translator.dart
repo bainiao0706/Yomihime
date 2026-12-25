@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
@@ -10,7 +11,7 @@ import 'package:pica_comic/foundation/image_translation/rate_limiter.dart';
 import 'package:pica_comic/foundation/image_translation/translation_performance_config.dart';
 import 'package:pica_comic/foundation/image_translation/translation_targets.dart';
 import 'package:pica_comic/foundation/log.dart';
-import 'package:pica_comic/network/app_dio.dart';
+
 
 /// One page's translation outcome: the per-bubble texts (aligned with the
 /// input, empty where the model refused/failed) plus any proper-noun
@@ -428,11 +429,12 @@ abstract class LlmTranslator {
     var dio = Dio(
       BaseOptions(
         connectTimeout: const Duration(seconds: 15),
+        responseType: ResponseType.plain,
         receiveTimeout: probeTimeout,
         headers: {if (apiKey.isNotEmpty) 'Authorization': 'Bearer $apiKey'},
         validateStatus: (status) => status != null && status < 500,
       ),
-    )..httpClientAdapter = AppHttpAdapter(false);
+    );
     try {
       var response = await dio.get('$baseUrl/models');
       if (response.statusCode != 200) {
@@ -441,7 +443,7 @@ abstract class LlmTranslator {
           '${_briefBody(response.data)}',
         );
       }
-      var data = response.data;
+      final data = jsonDecode(response.data as String);
       // OpenAI shape: {data: [{id: ...}, ...]}. Some gateways return a bare
       // list or {models:[...]} (ollama); tolerate all three.
       List<dynamic>? list;
@@ -506,6 +508,8 @@ abstract class LlmTranslator {
     if (activeIsPublicFree) {
       return _translateBatchPublic(texts, targetLang);
     }
+    final endpoint = _endpoint;
+    final model = _model;
     var target = TranslationTargets.promptName(targetLang);
     var systemPrompt = LlmPromptStore.resolve(target);
     var payload = jsonEncode({
@@ -518,14 +522,17 @@ abstract class LlmTranslator {
     var dio = Dio(
       BaseOptions(
         connectTimeout: const Duration(seconds: 20),
+        responseType: ResponseType.plain,
+        sendTimeout: requestTimeout,
         receiveTimeout: requestTimeout,
         headers: {
           'Content-Type': 'application/json',
+          'Accept': 'application/json',
           if (_apiKey.isNotEmpty) 'Authorization': 'Bearer $_apiKey',
         },
         validateStatus: (status) => status != null && status < 500,
       ),
-    )..httpClientAdapter = AppHttpAdapter(false);
+    );
     var bucket = LlmProviderStore.active?.id ?? 'default';
     // Backstop for a leaked slot, NOT a congestion limit. Queueing behind other
     // pages is normal and must be allowed to wait: with the limit backed off to
@@ -552,10 +559,14 @@ abstract class LlmTranslator {
         Duration? retryAfter;
         var contentFailure = false;
         try {
-          var response = await dio.post(
-            _endpoint,
+          final remaining = giveUpAt.difference(DateTime.now());
+          if (remaining <= Duration.zero) throw TimeoutException('翻译请求超时');
+          final limit = remaining < requestTimeout ? remaining : requestTimeout;
+          final token = CancelToken();
+          final response = await dio.post(
+            endpoint,
             data: {
-              'model': _model,
+              'model': model,
               // No sampling params: some endpoints only accept their model's
               // fixed values (e.g. "only 1 is allowed") and reject the request
               // outright; the server-side default works everywhere.
@@ -564,19 +575,27 @@ abstract class LlmTranslator {
                 {'role': 'user', 'content': payload},
               ],
             },
-          );
+            cancelToken: token,
+          ).timeout(limit, onTimeout: () {
+            token.cancel();
+            throw TimeoutException('翻译请求超时', limit);
+          });
           var status = response.statusCode ?? 0;
           if (status == 200) {
             // The endpoint answered and was billed; anything wrong from here on
             // is the reply's content, not the transport.
             contentFailure = true;
-            var content =
-                response.data['choices']?[0]?['message']?['content'] as String?;
+            final decoded = jsonDecode(response.data as String);
+            final choices = decoded is Map ? decoded['choices'] : null;
+            final message = choices is List && choices.isNotEmpty && choices.first is Map
+                ? choices.first['message'] : null;
+            final content = message is Map ? message['content'] as String? : null;
             if (content == null || content.isEmpty) {
               throw Exception('LLM response has no content');
             }
+            final parsed = _parse(content, texts.length);
             _aimd.onSuccess(bucket);
-            return _parse(content, texts.length);
+            return parsed;
           }
           lastError = Exception(
             'LLM endpoint returned $status: ${_briefBody(response.data)}',
@@ -614,13 +633,14 @@ abstract class LlmTranslator {
         }
         var wait = backoff(attempt, retryAfter: retryAfter);
         // Stop if the budget is already spent, or if sleeping would overrun it.
-        if (DateTime.now().add(wait).isAfter(giveUpAt)) {
+        if (attempt + 1 == maxAttempts || DateTime.now().add(wait).isAfter(giveUpAt)) {
           break;
         }
         await Future.delayed(wait);
       }
       throw Exception('LLM translation failed: $lastError');
     } finally {
+      dio.close(force: true);
       _gate.release(bucket);
     }
   }

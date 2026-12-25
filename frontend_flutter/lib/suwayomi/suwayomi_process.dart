@@ -142,18 +142,24 @@ class SuwayomiProcessManager {
   }
 
   static Future<List<String>> resolveJvmProxyArgs({String? httpProxy}) async {
-    final args = <String>['-Djava.net.useSystemProxies=true'];
     final target = _parseProxySpec(httpProxy) ?? await _detectSystemHttpProxy();
     if (target != null && await _isTcpReachable(target.host, target.port)) {
-      args.addAll([
+      // Do NOT combine -Djava.net.useSystemProxies=true with explicit proxy
+      // properties on JDK 21/Windows: DefaultProxySelector conflicts with
+      // local HTTP proxies (e.g. Clash 127.0.0.1:7897) and can trigger fast
+      // 502 Bad Gateway / SSLHandshakeException inside OkHttp.
+      return [
         '-Dhttp.proxyHost=${target.host}',
         '-Dhttp.proxyPort=${target.port}',
         '-Dhttps.proxyHost=${target.host}',
         '-Dhttps.proxyPort=${target.port}',
         '-Dhttp.nonProxyHosts=localhost|127.*|[::1]',
-      ]);
+      ];
     }
-    return args;
+    if (Platform.isWindows) {
+      return const [];
+    }
+    return const ['-Djava.net.useSystemProxies=true'];
   }
 
   Future<void> start({

@@ -230,6 +230,18 @@ class TapController {
             label: "保存图片".tl,
             onTap: logic.saveCurrentImageCallback!,
           ),
+        if (logic.saveTranslatedCallback != null)
+          menuItem(
+            icon: Icons.translate,
+            label: '保存译图',
+            onTap: logic.saveTranslatedCallback!,
+          ),
+        if (logic.exportTranslatedCallback != null)
+          menuItem(
+            icon: Icons.collections_outlined,
+            label: '保存当前章节已翻译图片',
+            onTap: logic.exportTranslatedCallback!,
+          ),
         if (logic.shareCurrentImageCallback != null)
           menuItem(
             icon: Icons.share_outlined,
