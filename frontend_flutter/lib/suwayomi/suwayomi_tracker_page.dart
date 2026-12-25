@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:pica_comic/foundation/app.dart';
+import 'package:pica_comic/foundation/windows_webview.dart';
 import 'package:pica_comic/network/http_client.dart';
 import 'package:pica_comic/utils/show_blurred_dialog.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -73,19 +74,6 @@ void _notify(BuildContext context, String message) {
 bool _isWebUrl(Uri uri) =>
     (uri.scheme == 'http' || uri.scheme == 'https') && uri.host.isNotEmpty;
 
-String? _webviewProxy(String? proxy) {
-  const hostLabel = r'[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?';
-  const host = '$hostLabel(?:\\.$hostLabel)*\\.?';
-  const ipv6 = r'\[[0-9a-fA-F:.]+\]';
-  final value = proxy?.trim();
-  if (value == null || !RegExp('^(?:$host|$ipv6):[0-9]+\$').hasMatch(value)) {
-    return null;
-  }
-  final uri = Uri.tryParse('http://$value');
-  if (uri == null || uri.port < 1 || uri.port > 65535) return null;
-  return value;
-}
-
 bool _isOAuthCallback(String url, Uri? redirect) {
   final uri = Uri.tryParse(url);
   if (uri == null || !uri.hasScheme) return false;
@@ -150,6 +138,12 @@ class _TrackerImage extends StatelessWidget {
         color: colors.onSurfaceVariant,
       ),
     );
+    final customUa = SuwayomiService.instance.customUserAgent.trim();
+    final imageHeaders = <String, String>{
+      if (server != null && _isWebUrl(server) && uri != null && uri.origin == server.origin)
+        ...client.authHeaders(),
+      if (customUa.isNotEmpty) 'User-Agent': customUa,
+    };
     return SizedBox(
       width: cover ? 48 : 36,
       height: cover ? 64 : 36,
@@ -159,11 +153,7 @@ class _TrackerImage extends StatelessWidget {
             ? placeholder
             : Image.network(
                 url,
-                headers: server != null &&
-                        _isWebUrl(server) &&
-                        uri.origin == server.origin
-                    ? client.authHeaders()
-                    : null,
+                headers: imageHeaders.isEmpty ? null : imageHeaders,
                 fit: cover ? BoxFit.cover : BoxFit.contain,
                 errorBuilder: (context, error, stackTrace) => placeholder,
               ),
@@ -276,11 +266,20 @@ class _SuwayomiTrackersSettingsPageState
     extends _TrackerPageState<SuwayomiTrackersSettingsPage> {
   List<SuwayomiTracker> _trackers = const [];
   Webview? _oauthWindow;
+  WindowsWebViewWindow? _windowsOAuthWindow;
   bool _oauthWindowClosed = true;
   bool _oauthWindowClosing = false;
   bool _authorizing = false;
 
   void _closeOAuthWindow() {
+    final winWindow = _windowsOAuthWindow;
+    if (winWindow != null && !_oauthWindowClosed && !_oauthWindowClosing) {
+      _oauthWindowClosing = true;
+      unawaited(winWindow.closeWindow().catchError((_) {
+        _oauthWindowClosing = false;
+      }));
+      return;
+    }
     final window = _oauthWindow;
     if (window == null || _oauthWindowClosed || _oauthWindowClosing) return;
     _oauthWindowClosing = true;
@@ -317,13 +316,92 @@ class _SuwayomiTrackersSettingsPageState
     final title = '登录 ${tracker.name}';
     switch (defaultTargetPlatform) {
       case TargetPlatform.windows:
+        if (kIsWeb || !await isWindowsWebViewAvailable()) {
+          throw UnsupportedError('WebView');
+        }
+        if (!mounted) return null;
+        final proxy = sanitizeWebViewProxy(await getProxy());
+        if (!mounted) return null;
+        final userDataFolder = '${App.dataPath}\\webview_oauth';
+        ensureWebViewDataFolder(userDataFolder);
+        var handled = false;
+        var windowClosed = false;
+        String? callback;
+        final result = Completer<String?>();
+        Timer? poll;
+        var polling = false;
+
+        Future<void> capture(String? url) async {
+          if (url == null || handled || windowClosed || _oauthWindowClosing) {
+            return;
+          }
+          if (url.startsWith('"') && url.endsWith('"')) {
+            try {
+              url = jsonDecode(url) as String;
+            } on FormatException {
+              return;
+            }
+          }
+          if (url == authUrl || !_isOAuthCallback(url, redirect)) return;
+          handled = true;
+          callback = url;
+          poll?.cancel();
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+          if (!windowClosed) _closeOAuthWindow();
+        }
+
+        final customUa = SuwayomiService.instance.customUserAgent.trim();
+        final window = await WindowsWebViewWindow.open(
+          url: authUrl,
+          userDataFolder: userDataFolder,
+          title: title,
+          proxy: proxy,
+          userAgent: customUa.isNotEmpty ? customUa : null,
+          onUrlChanged: (url) => unawaited(capture(url)),
+        );
+        _windowsOAuthWindow = window;
+        _oauthWindowClosed = false;
+        _oauthWindowClosing = false;
+        unawaited(window.onClose.then((_) {
+          windowClosed = true;
+          _oauthWindowClosed = true;
+          poll?.cancel();
+          if (!result.isCompleted) {
+            result.complete(callback);
+          }
+        }));
+
+        try {
+          if (!mounted) {
+            _closeOAuthWindow();
+            return await result.future;
+          }
+          poll = Timer.periodic(const Duration(milliseconds: 500), (_) async {
+            if (handled || windowClosed || _oauthWindowClosing || polling) {
+              return;
+            }
+            polling = true;
+            try {
+              final url = await window.evaluateJavaScript('location.href');
+              unawaited(capture(url));
+            } catch (_) {
+              // Navigation or window shutdown can interrupt script evaluation.
+            } finally {
+              polling = false;
+            }
+          });
+          return await result.future;
+        } finally {
+          poll?.cancel();
+          _windowsOAuthWindow = null;
+        }
       case TargetPlatform.macOS:
       case TargetPlatform.linux:
         if (kIsWeb || !await WebviewWindow.isWebviewAvailable()) {
           throw UnsupportedError('WebView');
         }
         if (!mounted) return null;
-        final proxy = _webviewProxy(await getProxy());
+        final proxy = sanitizeWebViewProxy(await getProxy());
         if (!mounted) return null;
         final window = await WebviewWindow.create(
           configuration: CreateConfiguration(

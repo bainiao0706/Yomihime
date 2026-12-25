@@ -312,8 +312,9 @@ fun applicationSetup() {
     Extension.cleanupExtensionFiles()
 
     // Initialize NetworkHelper early
-    Injekt
-        .get<NetworkHelper>()
+    val networkHelper = Injekt.get<NetworkHelper>()
+    networkHelper.loadUserAgentSettings()
+    networkHelper
         .userAgentFlow
         .onEach { System.setProperty("http.agent", it) }
         .launchIn(GlobalScope)

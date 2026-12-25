@@ -267,7 +267,7 @@ class _DownloadingTileState extends State<_DownloadingTile> {
               clipBehavior: Clip.antiAlias,
               child: AnimatedImage(
                 image: CachedImageProvider(comic.cover,
-                    headers: {"User-Agent": webUA}),
+                    headers: {"User-Agent": effectiveWebUA}),
                 width: 84,
                 height: double.infinity,
                 fit: BoxFit.cover,

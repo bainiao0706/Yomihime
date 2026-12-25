@@ -614,4 +614,95 @@ class SourcePreferencesAndCookiesTest : GraphQLTest() {
             networkHelper.cookieStore.get(unrelatedUrl).map { it.name },
         )
     }
+
+    @Test
+    fun defaultUserAgentQueryAndSetDefaultUserAgentMutationWorkEndToEnd() {
+        val networkHelper = Injekt.get<NetworkHelper>()
+        val tempFile = Files.createTempFile("yomihime-gql-ua-", ".properties")
+        val unprivilegedId = createTestUser("ua-unpriv-user")
+        val unprivilegedUser = UserType.User(unprivilegedId, emptyList())
+        val permittedId = createTestUser("ua-perm-user")
+        val permittedUser = UserType.User(permittedId, listOf(UserPermission.MANAGE_SOURCE_PREFERENCES))
+
+        try {
+            networkHelper.configureUserAgentStorage(tempFile)
+            networkHelper.setDefaultUserAgent("", forceOverride = false)
+
+            val query =
+                """
+                query DefaultUA {
+                    defaultUserAgent {
+                        userAgent
+                        customUserAgent
+                        forceOverride
+                    }
+                }
+                """.trimIndent()
+            val mutation =
+                """
+                mutation SetDefaultUA(${'$'}input: SetDefaultUserAgentInput!) {
+                    setDefaultUserAgent(input: ${'$'}input) {
+                        clientMutationId
+                        userAgent
+                        customUserAgent
+                        forceOverride
+                    }
+                }
+                """.trimIndent()
+
+            val initial = graphql(query, user = unprivilegedUser)
+            initial.assertNoErrors()
+            assertEquals(NetworkHelper.DEFAULT_USER_AGENT, initial.dataPath("defaultUserAgent", "userAgent"))
+            assertEquals("", initial.dataPath("defaultUserAgent", "customUserAgent"))
+            assertEquals(false, initial.dataPath("defaultUserAgent", "forceOverride"))
+
+            graphql(
+                mutation,
+                mapOf("input" to mapOf("userAgent" to "BlockedUA/1.0", "forceOverride" to true)),
+                user = unprivilegedUser,
+            ).also { res ->
+                res.assertHasError()
+                assertTrue(res.errors.toString().contains("Forbidden"))
+            }
+
+            val customUa = "YomihimeDesktop/2.0"
+            val updated =
+                graphql(
+                    mutation,
+                    mapOf(
+                        "input" to
+                            mapOf(
+                                "clientMutationId" to "ua-1",
+                                "userAgent" to customUa,
+                                "forceOverride" to true,
+                            ),
+                    ),
+                    user = permittedUser,
+                )
+            updated.assertNoErrors()
+            assertEquals("ua-1", updated.dataPath("setDefaultUserAgent", "clientMutationId"))
+            assertEquals(customUa, updated.dataPath("setDefaultUserAgent", "userAgent"))
+            assertEquals(customUa, updated.dataPath("setDefaultUserAgent", "customUserAgent"))
+            assertEquals(true, updated.dataPath("setDefaultUserAgent", "forceOverride"))
+
+            val reloadedSource = runBlocking { GetSource.getSourceOrNull(sourceId) as HttpSource }
+            assertEquals(customUa, reloadedSource.headers["User-Agent"])
+
+            val reset =
+                graphql(
+                    mutation,
+                    mapOf("input" to mapOf("userAgent" to "   ", "forceOverride" to false)),
+                    user = permittedUser,
+                )
+            reset.assertNoErrors()
+            assertEquals(NetworkHelper.DEFAULT_USER_AGENT, reset.dataPath("setDefaultUserAgent", "userAgent"))
+            assertEquals("", reset.dataPath("setDefaultUserAgent", "customUserAgent"))
+            assertEquals(false, reset.dataPath("setDefaultUserAgent", "forceOverride"))
+        } finally {
+            networkHelper.setDefaultUserAgent("", forceOverride = false)
+            networkHelper.setUserAgent(originalUserAgent)
+            networkHelper.configureUserAgentStorage(null)
+            Files.deleteIfExists(tempFile)
+        }
+    }
 }

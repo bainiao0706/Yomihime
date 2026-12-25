@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:pica_comic/components/components.dart';
 import 'package:pica_comic/foundation/app.dart';
+import 'package:pica_comic/foundation/windows_webview.dart';
 import 'package:pica_comic/network/http_client.dart';
 import 'package:pica_comic/utils/app_url_launcher.dart';
 import 'package:pica_comic/utils/translations.dart';
@@ -254,11 +255,15 @@ class _ScriptLoginWebviewState extends State<_ScriptLoginWebview> {
 
   Future<void> _openDesktop() async {
     try {
+      final userDataFolder = '${App.dataPath}\\webview';
+      if (App.isWindows) {
+        ensureWebViewDataFolder(userDataFolder);
+      }
       final window = await WebviewWindow.create(
           configuration: CreateConfiguration(
-        userDataFolderWindows: '${App.dataPath}\\webview',
+        userDataFolderWindows: userDataFolder,
         title: widget.config['title']?.toString() ?? 'Login',
-        proxy: await getProxy(),
+        proxy: sanitizeWebViewProxy(await getProxy()),
       ));
       if (!mounted || _closed) {
         window.close();

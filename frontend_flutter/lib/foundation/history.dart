@@ -543,7 +543,7 @@ class HistoryManager {
       '$coverUrl#widget_cover',
       {
         'Cookie': EhNetwork().cookiesStr,
-        'User-Agent': webUA,
+        'User-Agent': effectiveWebUA,
         'Referer': EhNetwork().ehBaseUrl,
       },
     );

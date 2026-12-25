@@ -120,6 +120,7 @@ dependencies:
       ref: 2c79916b1a1a182280fec00def15b9cf3b0ee831
   unorm_dart: ^0.3.2
   ffi: ^2.2.0
+  flutter_avif: ^1.0.1
 
 dev_dependencies:
   flutter_test:

@@ -21,13 +21,15 @@ import suwayomi.tachidesk.manga.impl.download.PageDownloadLimiter
 import suwayomi.tachidesk.manga.impl.download.model.DownloadQueueItem
 import suwayomi.tachidesk.manga.impl.util.KoreaderHelper
 import suwayomi.tachidesk.manga.impl.util.createComicInfoFile
-import suwayomi.tachidesk.manga.impl.util.getChapterCachePath
 import suwayomi.tachidesk.manga.impl.util.getChapterCbzPath
 import suwayomi.tachidesk.manga.impl.util.getChapterDownloadPath
+import suwayomi.tachidesk.manga.impl.util.getChapterStagingPath
+import suwayomi.tachidesk.manga.impl.util.storage.ImageUtil
 import suwayomi.tachidesk.manga.model.table.ChapterTable
 import suwayomi.tachidesk.manga.model.table.MangaTable
 import java.io.File
 import java.io.InputStream
+import javax.imageio.ImageIO
 
 sealed class FileType {
     data class RegularFile(
@@ -96,7 +98,33 @@ abstract class ChaptersFilesProvider<Type : FileType>(
      */
     protected abstract suspend fun extractExistingDownload()
 
-    protected abstract suspend fun handleSuccessfulDownload()
+    protected abstract suspend fun handleSuccessfulDownload(files: List<File>)
+
+    private fun verifiedPages(folder: File, pageCount: Int): List<File> {
+        val pages = folder.listFiles().orEmpty()
+            .filter { it.isFile && it.name != COMIC_INFO_FILE && it.extension != "tmp" }
+            .groupBy { it.nameWithoutExtension }
+        return (0 until pageCount).map { index ->
+            val name = Page.getPageName(index, pageCount)
+            val candidates = pages[name] ?: error("Missing page $name in chapter $chapterId")
+            try {
+                val page = candidates.single()
+                val type = ImageUtil.findImageType { page.inputStream() }
+                // Some formats are decoded only by the client on JVMs without a matching ImageIO plugin.
+                val clientOnly = type == ImageUtil.ImageType.AVIF || type == ImageUtil.ImageType.HEIF || type == ImageUtil.ImageType.JXL
+                if (clientOnly && !ImageIO.getImageReadersByMIMEType(type.mime).hasNext()) {
+                    check(page.length() > 12)
+                } else {
+                    checkNotNull(ImageIO.read(page)).flush()
+                }
+                page
+            } catch (e: Exception) {
+                // Invalidate only generated staging files so a retry fetches this page again.
+                candidates.forEach { it.delete() }
+                throw IllegalStateException("Invalid page $name in chapter $chapterId", e)
+            }
+        }
+    }
 
     private suspend fun downloadImpl(
         download: DownloadQueueItem,
@@ -128,15 +156,12 @@ abstract class ChaptersFilesProvider<Type : FileType>(
 
         extractExistingDownload()
 
-        val finalDownloadFolder = getChapterDownloadPath(mangaId, chapterId)
-
-        val cacheChapterDir = getChapterCachePath(mangaId, chapterId)
+        val cacheChapterDir = getChapterStagingPath(mangaId, chapterId, pageCount)
         val downloadCacheFolder = File(cacheChapterDir)
         downloadCacheFolder.mkdirs()
 
         val completedFiles =
-            sequenceOf(File(finalDownloadFolder), downloadCacheFolder)
-                .flatMap { it.listFiles().orEmpty().asSequence() }
+            downloadCacheFolder.listFiles().orEmpty().asSequence()
                 .filter { it.isFile && it.extension.isNotEmpty() && it.extension != "tmp" }
                 .map { it.nameWithoutExtension }
                 .toSet()
@@ -176,7 +201,8 @@ abstract class ChaptersFilesProvider<Type : FileType>(
             },
         )
 
-        handleSuccessfulDownload()
+        val pages = withContext(Dispatchers.IO) { verifiedPages(downloadCacheFolder, pageCount) }
+        handleSuccessfulDownload(pages + File(downloadCacheFolder, COMIC_INFO_FILE))
 
         // Calculate and save Koreader hash for CBZ files
         val chapterFile = File(getChapterCbzPath(mangaId, chapterId))

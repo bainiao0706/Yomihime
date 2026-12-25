@@ -66,7 +66,7 @@ class CloudflareInterceptor extends Interceptor {
   @override
   void onRequest(RequestOptions options, RequestInterceptorHandler handler) {
     if (options.headers['cookie'].toString().contains('cf_clearance')) {
-      options.headers['user-agent'] = appdata.implicitData[3] ?? webUA;
+      options.headers['user-agent'] = appdata.implicitData[3] ?? effectiveWebUA;
     }
     handler.next(options);
   }

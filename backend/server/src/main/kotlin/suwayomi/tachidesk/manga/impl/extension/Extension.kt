@@ -14,10 +14,10 @@ import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.network.awaitSuccess
-import eu.kanade.tachiyomi.source.Source
-import eu.kanade.tachiyomi.source.SourceFactory
 import eu.kanade.tachiyomi.source.local.LocalSource
+import eu.kanade.tachiyomi.source.online.HttpSource
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import net.dongliu.apk.parser.ApkFile
@@ -111,7 +111,9 @@ object Extension {
             if (e is kotlin.coroutines.cancellation.CancellationException) throw e
             logger.warn(e) { "Could not initialize $RUNTIME_PACKAGE" }
         } catch (e: LinkageError) {
-            logger.warn(e) { "Incompatible $RUNTIME_PACKAGE" }
+            logger.warn(e) {
+                "Incompatible $RUNTIME_PACKAGE (jar='$name', class='$RUNTIME_FACTORY'): ${e::class.java.simpleName}: ${e.message}"
+            }
         }
     }
 
@@ -323,23 +325,28 @@ object Extension {
     ) {
         val jarPath = getJarPath(apkName)
 
-        // clear all loaded sources
-        sources.forEach { GetSource.unregisterSource(it) }
+        // invalidate JAR epoch and clear all loaded sources
+        GetSource.invalidateJar(jarPath, sources)
 
         release(jarPath)
     }
 
-    private fun release(jarPath: Path) {
-        val loader = PackageTools.jarLoaderMap.remove(jarPath.absolutePathString()) ?: return
+    private fun release(jarPath: Path): Boolean {
+        val loader = PackageTools.jarLoaderMap.remove(jarPath.absolutePathString())
+        GetSource.invalidateJar(jarPath, loader = loader)
+        if (loader == null) return false
+        var removedRuntime = false
         val properties = System.getProperties()
         synchronized(properties) {
             val registry = properties[RUNTIME_REGISTRY] as? Map<*, *>
             val entries = registry?.get("entries") as? Map<*, *>
             if (entries?.values?.any { it?.javaClass?.classLoader === loader } == true) {
                 properties.remove(RUNTIME_REGISTRY)
+                removedRuntime = true
             }
         }
         loader.close()
+        return removedRuntime
     }
 
     private fun unload(
@@ -432,7 +439,11 @@ object Extension {
                 } else {
                     null
                 }
-                release(jar)
+                val wasInstalledRuntime =
+                    isInstalled &&
+                        pkgName == RUNTIME_PACKAGE &&
+                        extension[ExtensionTable.classFQName] == RUNTIME_FACTORY
+                val releasedRuntime = release(jar)
                 val installed = try {
                     moveReplacing(staged, jar)
                     val loadedSources = sources(loadSources(jar, className))
@@ -454,11 +465,35 @@ object Extension {
                     }
                     InstalledJar(pkgName, jar, loadedSources.size, diagnostics)
                 } catch (e: Throwable) {
-                    release(jar)
+                    val failedReleaseRemovedRuntime = release(jar)
+                    var restoredFile = false
                     if (backup != null) {
                         moveReplacing(backup, jar)
+                        restoredFile = true
                     } else if (!staged.exists()) {
                         jar.deleteIfExists()
+                    }
+                    val restoreTarget =
+                        when {
+                            restoredFile && (releasedRuntime || (wasInstalledRuntime && oldJar == jar && className == RUNTIME_FACTORY)) -> jar
+                            failedReleaseRemovedRuntime && wasInstalledRuntime && oldJar != null && oldJar != jar && oldJar.exists(NOFOLLOW_LINKS) -> oldJar
+                            else -> null
+                        }
+                    if (restoreTarget != null) {
+                        try {
+                            loadSources(restoreTarget, RUNTIME_FACTORY)
+                        } catch (restoreError: Throwable) {
+                            if (restoreError is CancellationException || restoreError is VirtualMachineError) throw restoreError
+                            logger.error(restoreError) {
+                                "Failed to re-initialize rolled-back $RUNTIME_PACKAGE from $restoreTarget; server restart is required"
+                            }
+                            e.addSuppressed(
+                                IllegalStateException(
+                                    "Failed to re-initialize rolled-back $RUNTIME_PACKAGE from ${restoreTarget.name}; server restart is required",
+                                    restoreError,
+                                ),
+                            )
+                        }
                     }
                     throw e
                 }
@@ -494,15 +529,10 @@ object Extension {
         }
     }
 
-    private fun sources(main: Any): List<Source> =
-        when (main) {
-            is Source -> listOf(main)
-            is SourceFactory -> main.createSources()
-            else -> error("Unknown extension entry point ${main.javaClass}")
-        }
+    private fun sources(main: Any): List<HttpSource> = GetSource.validateHttpSources(main)
 
     private fun setupJar(
-        httpSources: List<Source>,
+        httpSources: List<HttpSource>,
         className: String,
         extensionName: String,
         extensionLibVersion: String,
@@ -661,30 +691,38 @@ object Extension {
     suspend fun uninstallExtension(pkgName: String) = changes.withLock {
         logger.debug { "Uninstalling $pkgName" }
 
-        transaction {
-            val extensionRecord = ExtensionTable.selectAll().where { ExtensionTable.pkgName eq pkgName }.first()
-            val extensionId = extensionRecord[ExtensionTable.id].value
+        val (installedApkName, sources) =
+            transaction {
+                val extensionRecord = ExtensionTable.selectAll().where { ExtensionTable.pkgName eq pkgName }.first()
+                val extensionId = extensionRecord[ExtensionTable.id].value
+                val installedApkName =
+                    extensionRecord[ExtensionTable.apkName]
+                        ?: throw NullPointerException("Missing $pkgName apkName")
 
-            val sources = SourceTable.selectAll().where { SourceTable.extension eq extensionId }.map { it[SourceTable.id].value }
+                val sources = SourceTable.selectAll().where { SourceTable.extension eq extensionId }.map { it[SourceTable.id].value }
 
-            SourceTable.deleteWhere { SourceTable.extension eq extensionId }
+                SourceTable.deleteWhere { SourceTable.extension eq extensionId }
 
-            if (
-                extensionRecord[ExtensionTable.isObsolete] ||
-                (extensionRecord[ExtensionTable.apkUrl] == null && extensionRecord[ExtensionTable.jarUrl] == null)
-            ) {
-                ExtensionTable.deleteWhere { ExtensionTable.pkgName eq pkgName }
-            } else {
-                ExtensionTable.update({ ExtensionTable.pkgName eq pkgName }) {
-                    it[isInstalled] = false
-                    it[hasUpdate] = false
-                    it[apkName] = null
+                if (
+                    extensionRecord[ExtensionTable.isObsolete] ||
+                    (extensionRecord[ExtensionTable.apkUrl] == null && extensionRecord[ExtensionTable.jarUrl] == null)
+                ) {
+                    ExtensionTable.deleteWhere { ExtensionTable.pkgName eq pkgName }
+                } else {
+                    ExtensionTable.update({ ExtensionTable.pkgName eq pkgName }) {
+                        it[isInstalled] = false
+                        it[hasUpdate] = false
+                        it[apkName] = null
+                    }
                 }
+
+                installedApkName to sources
             }
 
-            unload(extensionRecord, sources)
-
-            tryToDeleteFile(getJarPath(extensionRecord))
+        val jarPath = getJarPath(installedApkName)
+        PackageTools.blockJarUsageWhile(listOf(jarPath)) {
+            unload(installedApkName, sources)
+            tryToDeleteFile(jarPath)
         }
     }
 

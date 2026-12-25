@@ -624,7 +624,29 @@ class _SuwayomiAdvancedSettingsPageState
     );
     if (result == null) return;
     await _service.setCustomUserAgent(result);
-    _notify(result.trim().isEmpty ? '已恢复系统默认 User-Agent' : '已更新默认 User-Agent');
+    if (!mounted) return;
+    final base = result.trim().isEmpty
+        ? '已恢复系统默认 User-Agent'
+        : '已更新默认 User-Agent';
+    if (!_service.status.connected) {
+      _notify('$base（已本地保存，连接后端后自动同步）');
+    } else if (_service.lastUserAgentSyncError != null) {
+      _notify('$base（后端同步失败：${_service.lastUserAgentSyncError}）');
+    } else {
+      _notify('$base（已同步到后端）');
+    }
+  }
+
+  String _userAgentSubtitle() {
+    final ua = _service.customUserAgent.isEmpty
+        ? '系统默认'
+        : _service.customUserAgent;
+    final syncStatus = !_service.status.connected
+        ? '已全局生效（本地请求与 WebView）；后端未连接，连接后将自动同步'
+        : _service.lastUserAgentSyncError != null
+            ? '已全局生效（本地请求与 WebView）；后端同步失败：${_service.lastUserAgentSyncError}'
+            : '已全局生效（本地请求、WebView 与 Suwayomi 后端）';
+    return '$syncStatus\n$ua';
   }
 
   Future<void> _refreshLibraryCovers() async {
@@ -723,12 +745,19 @@ class _SuwayomiAdvancedSettingsPageState
             leading: const Icon(Icons.web_asset_outlined),
             title: const Text('默认 User-Agent 字符串'),
             subtitle: Text(
-              '仅保存偏好，当前请求未使用此设置\n${_service.customUserAgent.isEmpty ? '系统默认' : _service.customUserAgent}',
-              maxLines: 2,
+              _userAgentSubtitle(),
+              maxLines: 3,
               overflow: TextOverflow.ellipsis,
             ),
             trailing: const Icon(Icons.edit_outlined),
             onTap: _editUserAgent,
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('强制覆盖插件自带 User-Agent'),
+            subtitle: const Text('开启后，插件硬编码的 User-Agent 请求头也会被全局设置替换'),
+            value: _service.forceOverrideUserAgent,
+            onChanged: _service.setForceOverrideUserAgent,
           ),
         ],
       ),

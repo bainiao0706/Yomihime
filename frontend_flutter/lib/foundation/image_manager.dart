@@ -86,7 +86,7 @@ class ImageManager {
       final savePath = cachingFile.file.path;
       yield DownloadProgress(0, 100, url, savePath);
       headers = headers ?? {};
-      headers["User-Agent"] ??= webUA;
+      headers["User-Agent"] ??= effectiveWebUA;
       headers["Connection"] = "Keep-Alive";
       var realUrl = url;
       if (url.contains("s.exhentai.org")) {
@@ -191,7 +191,7 @@ class ImageManager {
           followRedirects: true,
           connectTimeout: const Duration(seconds: 8),
           receiveTimeout: const Duration(seconds: 20),
-          headers: {"user-agent": webUA, "cookie": EhNetwork().cookiesStr});
+          headers: {"user-agent": effectiveWebUA, "cookie": EhNetwork().cookiesStr});
 
       var dio = logDio(options);
 
@@ -501,7 +501,7 @@ class ImageManager {
       }
       var dio = logDio();
       dio.options.headers = {
-        "User-Agent": webUA,
+        "User-Agent": effectiveWebUA,
         "Referer": "https://hitomi.la/reader/$galleryId.html"
       };
 
@@ -672,7 +672,7 @@ class ImageManager {
           data: config['data'],
           options: Options(
               method: config['method'] ?? 'GET',
-              headers: config['headers'] ?? {'user-agent': webUA},
+              headers: config['headers'] ?? {'user-agent': effectiveWebUA},
               responseType: ResponseType.stream));
 
       final imageData = BytesBuilder();
@@ -802,7 +802,7 @@ class ImageManager {
           data: config['data'],
           options: Options(
               method: config['method'] ?? 'GET',
-              headers: config['headers'] ?? {'user-agent': webUA},
+              headers: config['headers'] ?? {'user-agent': effectiveWebUA},
               responseType: ResponseType.stream));
 
       final imageData = BytesBuilder();

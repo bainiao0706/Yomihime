@@ -59,7 +59,7 @@ class Avatar extends StatelessWidget {
                       )
                     : AnimatedImage(
                         image: CachedImageProvider(avatarUrl,
-                            headers: {"User-Agent": webUA}),
+                            headers: {"User-Agent": effectiveWebUA}),
                         fit: BoxFit.cover,
                         filterQuality: FilterQuality.medium),
               ),

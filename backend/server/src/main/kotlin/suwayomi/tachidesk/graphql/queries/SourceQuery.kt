@@ -10,6 +10,7 @@ package suwayomi.tachidesk.graphql.queries
 import com.expediagroup.graphql.generator.annotations.GraphQLDeprecated
 import com.expediagroup.graphql.generator.annotations.GraphQLIgnore
 import com.expediagroup.graphql.server.extensions.getValueFromDataLoader
+import eu.kanade.tachiyomi.network.NetworkHelper
 import graphql.schema.DataFetchingEnvironment
 import org.jetbrains.exposed.v1.core.Column
 import org.jetbrains.exposed.v1.core.Op
@@ -49,9 +50,27 @@ import suwayomi.tachidesk.manga.model.dataclass.ContentWarning
 import suwayomi.tachidesk.manga.model.table.SourceTable
 import suwayomi.tachidesk.server.JavalinSetup.future
 import suwayomi.tachidesk.server.user.UserPermission
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 import java.util.concurrent.CompletableFuture
 
 class SourceQuery {
+    data class DefaultUserAgentType(
+        val userAgent: String,
+        val customUserAgent: String,
+        val forceOverride: Boolean,
+    )
+
+    @RequireAuth
+    fun defaultUserAgent(): DefaultUserAgentType {
+        val networkHelper = Injekt.get<NetworkHelper>()
+        return DefaultUserAgentType(
+            userAgent = networkHelper.defaultUserAgentProvider(),
+            customUserAgent = networkHelper.customUserAgentProvider(),
+            forceOverride = networkHelper.isForceOverrideUserAgent(),
+        )
+    }
+
     @RequireAuth
     fun source(
         dataFetchingEnvironment: DataFetchingEnvironment,

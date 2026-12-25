@@ -67,14 +67,14 @@ object Page {
         chapterId: Int? = null,
         chapterIndex: Int? = null,
         index: Int,
-    ): Pair<InputStream, String> = getPageImage(mangaId, chapterId, chapterIndex, index, forDownload = false)
+    ): Pair<InputStream, String> = getPageImage(mangaId, chapterId, chapterIndex, index, downloadFolder = null)
 
     private suspend fun getPageImage(
         mangaId: Int,
         chapterId: Int?,
         chapterIndex: Int?,
         index: Int,
-        forDownload: Boolean,
+        downloadFolder: File?,
     ): Pair<InputStream, String> {
         require(index >= 0) { "Page index must be non-negative" }
         val mangaEntry = transaction { MangaTable.selectAll().where { MangaTable.id eq mangaId }.first() }
@@ -144,11 +144,11 @@ object Page {
 
         val fileName = getPageName(index, pageCount)
 
-        val cacheSaveDir = getChapterCachePath(mangaId, chapterId)
+        val cacheSaveDir = downloadFolder?.path ?: getChapterCachePath(mangaId, chapterId)
 
         // Note: don't care about invalidating cache because OS cache is not permanent
         return getImageResponse(cacheSaveDir, fileName) {
-            if (forDownload) source.getImageForDownload(tachiyomiPage) else source.getImage(tachiyomiPage)
+            if (downloadFolder != null) source.getImageForDownload(tachiyomiPage) else source.getImage(tachiyomiPage)
         }
     }
 
@@ -205,7 +205,7 @@ object Page {
         downloadCacheFolder: File,
         fileName: String,
     ) {
-        val (inputStream, mime) = getPageImage(mangaId, chapterId, null, index, forDownload = true)
+        val (inputStream, mime) = getPageImage(mangaId, chapterId, null, index, downloadCacheFolder)
         var temporaryPage: File? = null
         try {
             val convertedMime = inputStream.use { input ->

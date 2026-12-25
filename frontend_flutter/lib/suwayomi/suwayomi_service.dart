@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
+import 'package:pica_comic/foundation/def.dart';
 import 'package:pica_comic/foundation/log.dart';
 import 'package:pica_comic/network/http_client.dart';
 import 'package:pica_comic/suwayomi/suwayomi_client.dart';
@@ -13,6 +14,22 @@ import 'package:pica_comic/suwayomi/suwayomi_process.dart';
 import 'package:pica_comic/suwayomi/suwayomi_webdav_sync.dart';
 import 'package:pica_comic/suwayomi/suwayomi_win_notify.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+class SuwayomiExtensionActionResult {
+  const SuwayomiExtensionActionResult({
+    required this.installed,
+    required this.refreshed,
+    required this.message,
+    this.refreshError,
+  });
+
+  final bool installed;
+  final bool refreshed;
+  final String message;
+  final String? refreshError;
+
+  bool get needsRefreshRetry => installed && !refreshed;
+}
 
 class SuwayomiService extends ChangeNotifier {
   SuwayomiService._();
@@ -24,8 +41,18 @@ class SuwayomiService extends ChangeNotifier {
   SuwayomiAuthMode authMode = SuwayomiAuthMode.none;
   String username = '';
   String password = '';
-  String jarPath = SuwayomiProcessManager.defaultJarPath;
+  /// Empty means auto-resolve (bundled next to exe, then dev fallback).
+  /// Non-empty means the user explicitly selected a custom JAR path (preserved verbatim).
+  String jarPath = '';
   String customAppDataDir = '';
+
+  bool get isLoopbackServer =>
+      SuwayomiProcessManager.isLoopbackServerUrl(serverUrl);
+
+  SuwayomiJarResolution get jarResolution =>
+      SuwayomiProcessManager.resolveJar(customJarPath: jarPath);
+
+  String get effectiveJarPath => jarResolution.path;
 
   String get defaultAppDataDir => p.dirname(
         SuwayomiProcessManager.defaultRootDir
@@ -58,9 +85,92 @@ class SuwayomiService extends ChangeNotifier {
   int _activeLoads = 0;
   bool get loading => _activeLoads > 0;
   String? lastError;
+  String? lastStartupCacheClearWarning;
+  LocalImageCacheClearResult? lastStartupLocalCacheClearResult;
+  String? browseRefreshError;
+  SuwayomiExtensionActionResult? lastExtensionActionResult;
 
   Timer? _progressTimer;
   bool _disposed = false;
+  int _connectionEpoch = 0;
+
+  int get connectionEpoch => _connectionEpoch;
+
+  @visibleForTesting
+  Future<LocalImageCacheClearResult> Function()? debugLocalCacheClearer;
+
+  @visibleForTesting
+  SuwayomiClient Function({
+    required String baseUrl,
+    required SuwayomiAuthMode authMode,
+    required String username,
+    required String password,
+    required String customUserAgent,
+  })? debugClientFactory;
+
+  bool _isSessionCurrent(int epoch, SuwayomiClient activeClient) =>
+      !_disposed && epoch == _connectionEpoch && identical(activeClient, client);
+
+  void _requireConnected() {
+    if (!status.connected) {
+      throw StateError('未连接到服务器');
+    }
+  }
+
+  void _cancelSessionBackgroundWork() {
+    _progressTimer?.cancel();
+    _progressTimer = null;
+    _downloadSub?.cancel();
+    _downloadSub = null;
+    _downloadPollTimer?.cancel();
+    _downloadPollTimer = null;
+    _wsReconnectTimer?.cancel();
+    _wsReconnectTimer = null;
+    _updatePollTimer?.cancel();
+    _updatePollTimer = null;
+    _maintenanceTimer?.cancel();
+    _maintenanceTimer = null;
+  }
+
+  void _resetSessionForServerSwitch({bool notify = true}) {
+    _connectionEpoch++;
+    _cancelSessionBackgroundWork();
+    _activeLoads = 0;
+    _downloadedChaptersInFlight = null;
+    _downloadWsConnected = false;
+    _wsFinishedPendingRefresh = false;
+    status = SuwayomiServerInfo.disconnected;
+    managedNotice = null;
+    lastError = null;
+    lastStartupCacheClearWarning = null;
+    browseRefreshError = null;
+    lastUserAgentSyncError = null;
+    lastExtensionActionResult = null;
+    categories = const [];
+    libraryMangas = const [];
+    updates = const [];
+    updateErrors = [];
+    libraryUpdating = false;
+    _wasLibraryUpdating = false;
+    _preUpdateChapterIds = {};
+    libraryUpdateFinished = 0;
+    libraryUpdateTotal = 0;
+    _updatePollFailures = 0;
+    history = const [];
+    sources = const [];
+    extensions = [];
+    busyExtensionPkgs = {};
+    stores = [];
+    storeErrors = [];
+    lastJarInstall = null;
+    downloaderRunning = false;
+    downloadQueue = [];
+    downloadedChapters = [];
+    backendDownloadsPath = '';
+    backendDownloadAsCbz = false;
+    downloadVersion++;
+    if (notify) notifyListeners();
+  }
 
   // A fixed window still delivers the latest state during a continuous stream.
   void _notifyProgress() {
@@ -217,6 +327,8 @@ class SuwayomiService extends ChangeNotifier {
   bool privacySendCrashLogs = false;
   // Advanced
   String customUserAgent = '';
+  bool forceOverrideUserAgent = false;
+  String? lastUserAgentSyncError;
   String dohProvider = 'none';
   int logLevel = 1;
   bool preloadCoverColors = false;
@@ -249,13 +361,8 @@ class SuwayomiService extends ChangeNotifier {
     return null;
   }
 
-  bool _isLoopbackServerUrl(String url) {
-    final host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
-    return host == 'localhost' ||
-        host == '127.0.0.1' ||
-        host == '::1' ||
-        host == '[::1]';
-  }
+  bool _isLoopbackServerUrl(String url) =>
+      SuwayomiProcessManager.isLoopbackServerUrl(url);
 
   int _serverPort() {
     final uri = Uri.tryParse(serverUrl);
@@ -271,7 +378,10 @@ class SuwayomiService extends ChangeNotifier {
     authMode = SuwayomiAuthMode.fromWire(prefs.getString('suwayomi_auth_mode'));
     username = prefs.getString('suwayomi_username') ?? '';
     password = _decodeLocalSecret(prefs.getString('suwayomi_password') ?? '');
-    jarPath = prefs.getString('suwayomi_jar_path') ?? jarPath;
+    final savedJar = prefs.getString('suwayomi_jar_path');
+    jarPath = (savedJar != null && savedJar.trim().isNotEmpty)
+        ? savedJar.trim()
+        : '';
     customAppDataDir = prefs.getString('suwayomi_app_data_dir')?.trim() ?? '';
     panoramaCover =
         prefs.getBool('suwayomi_panorama_cover') ?? true;
@@ -360,7 +470,11 @@ class SuwayomiService extends ChangeNotifier {
         prefs.getBool('suwayomi_hide_notification_content') ?? false;
     privacySendCrashLogs =
         prefs.getBool('suwayomi_privacy_send_crash_logs') ?? false;
-    customUserAgent = prefs.getString('suwayomi_custom_user_agent') ?? '';
+    customUserAgent =
+        (prefs.getString('suwayomi_custom_user_agent') ?? '').trim();
+    forceOverrideUserAgent =
+        prefs.getBool('suwayomi_force_override_user_agent') ?? false;
+    customGlobalUA = customUserAgent;
     dohProvider = prefs.getString('suwayomi_doh_provider') ?? 'none';
     logLevel = (prefs.getInt('suwayomi_log_level') ?? 1).clamp(0, 2);
     _applyLogLevel();
@@ -376,17 +490,73 @@ class SuwayomiService extends ChangeNotifier {
     final connected = await checkConnection();
     if (!connected &&
         Platform.isWindows &&
-        _isLoopbackServerUrl(serverUrl) &&
-        File(jarPath).existsSync()) {
-      await startManagedServer(jarPath);
+        _isLoopbackServerUrl(serverUrl)) {
+      final resolvedJar = effectiveJarPath;
+      if (resolvedJar.isNotEmpty && File(resolvedJar).existsSync()) {
+        await startManagedServer(jarPath);
+      } else {
+        managedNotice = '未找到本地 Suwayomi-Server JAR，请在设置中选择 JAR 文件（需要 JDK 21+）';
+        notifyListeners();
+      }
     }
-    if (status.connected && clearChapterCacheOnStart) {
+    if (clearChapterCacheOnStart) {
+      _runStartupCacheClear();
+    }
+  }
+
+  void _runStartupCacheClear() {
+    lastStartupCacheClearWarning = null;
+    lastStartupLocalCacheClearResult = null;
+    final clearer =
+        debugLocalCacheClearer ?? SuwayomiClient.clearDiskImageCacheDetailed;
+    unawaited(
+      clearer().then((res) {
+        lastStartupLocalCacheClearResult = res;
+        if (res.failedCount > 0 || res.skippedActiveTempCount > 0) {
+          LogManager.addLog(
+            LogLevel.warning,
+            'Suwayomi',
+            '启动清理本地图片缓存完成: removed=${res.removedCount}, failed=${res.failedCount}, skippedTmp=${res.skippedActiveTempCount}',
+          );
+        }
+      }).catchError((Object e) {
+        LogManager.addLog(
+          LogLevel.warning,
+          'Suwayomi',
+          '启动清理本地图片缓存失败: $e',
+        );
+      }),
+    );
+    if (status.connected) {
+      final epoch = _connectionEpoch;
+      final activeClient = client;
       unawaited(
-        client
+        activeClient
             .execute(
               'mutation { clearCachedImages(input: { cachedPages: true, cachedThumbnails: false }) { cachedPages } }',
             )
-            .catchError((_) => <String, dynamic>{}),
+            .then((res) {
+          if (!_isSessionCurrent(epoch, activeClient)) return;
+          final cleared =
+              (res['clearCachedImages'] as Map<String, dynamic>?)?['cachedPages'];
+          if (cleared != true) {
+            final detail = cleared == false
+                ? '后端返回 cachedPages=false'
+                : '后端响应缺少 cachedPages 确认字段';
+            final msg = '启动清理后端章节缓存未确认成功：$detail';
+            lastStartupCacheClearWarning = msg;
+            lastError = msg;
+            LogManager.addLog(LogLevel.warning, 'Suwayomi', msg);
+            notifyListeners();
+          }
+        }).catchError((Object e) {
+          if (!_isSessionCurrent(epoch, activeClient)) return;
+          final msg = '启动清理后端章节缓存失败: $e';
+          lastStartupCacheClearWarning = msg;
+          lastError = msg;
+          LogManager.addLog(LogLevel.warning, 'Suwayomi', msg);
+          notifyListeners();
+        }),
       );
     }
   }
@@ -398,13 +568,22 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   void _rebuildClient() {
-    client = SuwayomiClient(
-      baseUrl: serverUrl,
-      authMode: authMode,
-      username: username,
-      password: password,
-      customUserAgent: customUserAgent,
-    );
+    final factory = debugClientFactory;
+    client = factory != null
+        ? factory(
+            baseUrl: serverUrl,
+            authMode: authMode,
+            username: username,
+            password: password,
+            customUserAgent: customUserAgent,
+          )
+        : SuwayomiClient(
+            baseUrl: serverUrl,
+            authMode: authMode,
+            username: username,
+            password: password,
+            customUserAgent: customUserAgent,
+          );
   }
 
   Future<void> setPanoramaCover(bool value) async {
@@ -601,10 +780,22 @@ class SuwayomiService extends ChangeNotifier {
     required String user,
     required String pass,
   }) async {
-    serverUrl = url.trim().isEmpty ? 'http://127.0.0.1:4567' : url.trim();
+    final nextUrl = url.trim().isEmpty ? 'http://127.0.0.1:4567' : url.trim();
+    final nextUser = user.trim();
+    final connectionChanged = nextUrl != serverUrl ||
+        mode != authMode ||
+        nextUser != username ||
+        pass != password;
+    serverUrl = nextUrl;
     authMode = mode;
-    username = user.trim();
+    username = nextUser;
     password = pass;
+    if (connectionChanged) {
+      _rebuildClient();
+      _resetSessionForServerSwitch();
+    }
+    final saveEpoch = _connectionEpoch;
+    final saveClient = client;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('suwayomi_url', serverUrl);
     await prefs.setString('suwayomi_auth_mode', authMode.wireName);
@@ -614,35 +805,42 @@ class SuwayomiService extends ChangeNotifier {
     } else {
       await prefs.setString('suwayomi_password', _encodeLocalSecret(password));
     }
-    _rebuildClient();
+    if (!_isSessionCurrent(saveEpoch, saveClient)) return;
     await checkConnection();
   }
 
   Future<void> startManagedServer(String customJarPath) async {
     jarPath = customJarPath.trim();
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('suwayomi_jar_path', jarPath);
+    if (!_isSessionCurrent(epoch, activeClient)) return;
     try {
       String? httpProxy;
       try {
         httpProxy = await getProxy();
       } catch (_) {}
+      if (!_isSessionCurrent(epoch, activeClient)) return;
       await processManager.start(
-        jarPath: jarPath,
+        jarPath: effectiveJarPath,
         rootDir: effectiveServerRootDir,
         port: _serverPort(),
         httpProxy: httpProxy,
       );
+      if (!_isSessionCurrent(epoch, activeClient)) return;
       managedNotice = '已启动，正在等待 Suwayomi-Server 就绪…';
       notifyListeners();
       for (var i = 0; i < 25; i++) {
         await Future.delayed(const Duration(seconds: 1));
+        if (!_isSessionCurrent(epoch, activeClient)) return;
         if (!processManager.isRunning) {
           managedNotice = '进程已退出，请查看 yomihime-managed-server.log';
           notifyListeners();
           return;
         }
         final ok = await checkConnection();
+        if (!_isSessionCurrent(epoch, activeClient)) return;
         if (ok) {
           managedNotice = '后端已就绪 (${status.version})';
           notifyListeners();
@@ -652,27 +850,61 @@ class SuwayomiService extends ChangeNotifier {
       managedNotice = '等待超时，可稍后点击「测试连接」';
       notifyListeners();
     } catch (e) {
+      if (!_isSessionCurrent(epoch, activeClient)) return;
       managedNotice = e.toString();
       notifyListeners();
     }
   }
 
   Future<void> stopManagedServer() async {
-    _maintenanceTimer?.cancel();
-    _maintenanceTimer = null;
-    await processManager.stop();
+    final epoch = _connectionEpoch;
+    final activeClient = client;
+    if (processManager.isRunning) {
+      managedNotice = '正在停止本地后端…';
+      notifyListeners();
+    }
+    final result = await processManager.stop();
+    if (!_isSessionCurrent(epoch, activeClient)) return;
+    if (!result.succeeded) {
+      final msg = result.message ??
+          (result.outcome == SuwayomiStopOutcome.timedOut
+              ? '停止本地后端超时，进程可能仍在运行，请重试停止'
+              : '停止本地后端失败，进程可能仍在运行，请重试停止');
+      managedNotice = msg;
+      lastError = msg;
+      notifyListeners();
+      return;
+    }
+    _resetSessionForServerSwitch(notify: false);
     managedNotice = '已停止本地后端';
     status = SuwayomiServerInfo.disconnected;
     notifyListeners();
   }
 
   Future<bool> checkConnection() async {
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     try {
-      final info = await client.bootstrap();
+      final info = await activeClient.bootstrap();
+      if (!_isSessionCurrent(epoch, activeClient)) return false;
       status = info;
       lastError = null;
       notifyListeners();
+      if (!status.connected) {
+        _cancelSessionBackgroundWork();
+        return false;
+      }
+      final shouldSyncUa =
+          customUserAgent.isNotEmpty || forceOverrideUserAgent;
+      if (!shouldSyncUa) {
+        lastUserAgentSyncError = null;
+      }
       await Future.wait([
+        if (shouldSyncUa)
+          _syncUserAgentToBackend(
+            epoch: epoch,
+            activeClient: activeClient,
+          ),
         refreshLibrary(),
         refreshUpdates(),
         refreshHistory(),
@@ -681,11 +913,15 @@ class SuwayomiService extends ChangeNotifier {
         refreshDownloadedChapters(),
         refreshDownloadSettings(),
       ]);
+      if (!_isSessionCurrent(epoch, activeClient) || !status.connected) {
+        return false;
+      }
       _subscribeDownloads();
       _ensureDownloadPolling();
       _ensureMaintenanceScheduler();
       return true;
     } catch (e) {
+      if (!_isSessionCurrent(epoch, activeClient)) return false;
       status = SuwayomiServerInfo(
         name: '',
         version: '',
@@ -695,8 +931,7 @@ class SuwayomiService extends ChangeNotifier {
         error: e.toString(),
       );
       lastError = e.toString();
-      _maintenanceTimer?.cancel();
-      _maintenanceTimer = null;
+      _cancelSessionBackgroundWork();
       notifyListeners();
       return false;
     }
@@ -704,14 +939,25 @@ class SuwayomiService extends ChangeNotifier {
 
   void _ensureMaintenanceScheduler() {
     _maintenanceTimer?.cancel();
+    _maintenanceTimer = null;
     if (!status.connected) return;
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     _maintenanceTimer = Timer.periodic(const Duration(minutes: 30), (_) {
-      unawaited(_runScheduledMaintenance());
+      if (!_isSessionCurrent(epoch, activeClient) || !status.connected) {
+        _maintenanceTimer?.cancel();
+        _maintenanceTimer = null;
+        return;
+      }
+      unawaited(_runScheduledMaintenance(epoch, activeClient));
     });
   }
 
-  Future<void> _runScheduledMaintenance() async {
-    if (!status.connected) return;
+  Future<void> _runScheduledMaintenance(
+    int epoch,
+    SuwayomiClient activeClient,
+  ) async {
+    if (!_isSessionCurrent(epoch, activeClient) || !status.connected) return;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     if (autoBackupHours > 0) {
       final intervalMs = autoBackupHours * 3600 * 1000;
@@ -723,6 +969,7 @@ class SuwayomiService extends ChangeNotifier {
         }
       }
     }
+    if (!_isSessionCurrent(epoch, activeClient) || !status.connected) return;
     if (webdavAutoSyncHours > 0 &&
         webdavUrl.trim().isNotEmpty &&
         !webdavSyncing) {
@@ -772,17 +1019,24 @@ class SuwayomiService extends ChangeNotifier {
 
   void _subscribeDownloads() {
     _wsReconnectTimer?.cancel();
+    _wsReconnectTimer = null;
     _downloadSub?.cancel();
+    _downloadSub = null;
     _downloadWsConnected = false;
     _wsFinishedPendingRefresh = false;
-    _downloadSub = client.observeDownloads(
+    if (!status.connected) return;
+    final epoch = _connectionEpoch;
+    final activeClient = client;
+    _downloadSub = activeClient.observeDownloads(
       onFinished: (_) {
+        if (!_isSessionCurrent(epoch, activeClient)) return;
         _wsFinishedPendingRefresh = true;
         downloadVersion++;
         unawaited(refreshDownloadedChapters());
       },
     ).listen(
       (event) {
+        if (!_isSessionCurrent(epoch, activeClient)) return;
         final diff = _compareQueue(event.$2);
         final publish = !_downloadWsConnected || _wsFinishedPendingRefresh ||
             downloaderRunning != event.$1 || diff.changed;
@@ -798,12 +1052,14 @@ class SuwayomiService extends ChangeNotifier {
         if (publish) _notifyProgress();
       },
       onError: (Object e) {
+        if (!_isSessionCurrent(epoch, activeClient)) return;
         _downloadWsConnected = false;
         LogManager.addLog(
             LogLevel.warning, 'Suwayomi', '下载进度 WebSocket 断开，切换为轮询: $e');
         _scheduleWsReconnect();
       },
       onDone: () {
+        if (!_isSessionCurrent(epoch, activeClient)) return;
         _downloadWsConnected = false;
         if (status.connected) {
           _scheduleWsReconnect();
@@ -814,9 +1070,14 @@ class SuwayomiService extends ChangeNotifier {
 
   void _scheduleWsReconnect() {
     if (!status.connected) return;
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     _wsReconnectTimer?.cancel();
     _wsReconnectTimer = Timer(const Duration(seconds: 5), () {
-      if (status.connected && !_downloadWsConnected) {
+      _wsReconnectTimer = null;
+      if (_isSessionCurrent(epoch, activeClient) &&
+          status.connected &&
+          !_downloadWsConnected) {
         _subscribeDownloads();
       }
     });
@@ -824,8 +1085,16 @@ class SuwayomiService extends ChangeNotifier {
 
   void _ensureDownloadPolling() {
     _downloadPollTimer?.cancel();
+    _downloadPollTimer = null;
+    if (!status.connected) return;
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     _downloadPollTimer = Timer.periodic(const Duration(seconds: 2), (_) {
-      if (!status.connected) return;
+      if (!_isSessionCurrent(epoch, activeClient) || !status.connected) {
+        _downloadPollTimer?.cancel();
+        _downloadPollTimer = null;
+        return;
+      }
       final hasActive = downloadQueue.any((e) => e.state != 'ERROR');
       if (!_downloadWsConnected && hasActive) {
         unawaited(refreshDownloads(background: true));
@@ -834,74 +1103,117 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   Future<void> refreshLibrary() async {
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     _startRefresh();
     try {
       final results = await Future.wait([
-        client.getCategories(),
-        client.getLibraryMangas(),
+        activeClient.getCategories(),
+        activeClient.getLibraryMangas(),
       ]);
+      if (!_isSessionCurrent(epoch, activeClient)) return;
       categories = results[0] as List<SuwayomiCategory>;
       libraryMangas = results[1] as List<SuwayomiManga>;
     } catch (e) {
+      if (!_isSessionCurrent(epoch, activeClient)) return;
       lastError = e.toString();
     } finally {
-      _endLoad();
-      notifyListeners();
+      if (_isSessionCurrent(epoch, activeClient)) {
+        _endLoad();
+        notifyListeners();
+      }
     }
   }
 
   Future<void> refreshUpdates() async {
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     _startRefresh();
     try {
-      updates = await client.getRecentUpdates();
-      updateErrors = await client.getLibraryUpdateErrors();
+      final nextUpdates = await activeClient.getRecentUpdates();
+      if (!_isSessionCurrent(epoch, activeClient)) return;
+      final nextErrors = await activeClient.getLibraryUpdateErrors();
+      if (!_isSessionCurrent(epoch, activeClient)) return;
+      updates = nextUpdates;
+      updateErrors = nextErrors;
     } catch (e) {
+      if (!_isSessionCurrent(epoch, activeClient)) return;
       lastError = e.toString();
     } finally {
-      _endLoad();
-      notifyListeners();
+      if (_isSessionCurrent(epoch, activeClient)) {
+        _endLoad();
+        notifyListeners();
+      }
     }
   }
 
   Future<void> clearUpdateErrors({List<int>? mangaIds}) async {
+    if (!status.connected) {
+      lastError = '未连接到服务器';
+      notifyListeners();
+      return;
+    }
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     try {
-      await client.clearLibraryUpdateErrors(mangaIds: mangaIds);
-      updateErrors = await client.getLibraryUpdateErrors();
+      await activeClient.clearLibraryUpdateErrors(mangaIds: mangaIds);
+      if (!_isSessionCurrent(epoch, activeClient)) return;
+      final nextErrors = await activeClient.getLibraryUpdateErrors();
+      if (!_isSessionCurrent(epoch, activeClient)) return;
+      updateErrors = nextErrors;
       notifyListeners();
     } catch (e) {
+      if (!_isSessionCurrent(epoch, activeClient)) return;
       lastError = e.toString();
       notifyListeners();
     }
   }
 
   Future<void> triggerLibraryUpdate() async {
+    _requireConnected();
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     _preUpdateChapterIds = updates.map((e) => e.id).toSet();
     _wasLibraryUpdating = true;
     _updatePollFailures = 0;
-    await client.triggerLibraryUpdate();
+    await activeClient.triggerLibraryUpdate();
+    if (!_isSessionCurrent(epoch, activeClient)) return;
     await pollLibraryUpdateStatus();
   }
 
   Future<void> triggerCategoryUpdate(int categoryId) async {
+    _requireConnected();
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     _preUpdateChapterIds = updates.map((e) => e.id).toSet();
     _wasLibraryUpdating = true;
     _updatePollFailures = 0;
-    await client.updateCategoryManga(categoryId);
+    await activeClient.updateCategoryManga(categoryId);
+    if (!_isSessionCurrent(epoch, activeClient)) return;
     await pollLibraryUpdateStatus();
   }
 
   Future<void> stopLibraryUpdate() async {
+    _requireConnected();
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     _updatePollTimer?.cancel();
+    _updatePollTimer = null;
     _wasLibraryUpdating = false;
     _updatePollFailures = 0;
-    await client.stopLibraryUpdate();
+    await activeClient.stopLibraryUpdate();
+    if (!_isSessionCurrent(epoch, activeClient)) return;
     libraryUpdating = false;
     notifyListeners();
   }
 
   Future<void> pollLibraryUpdateStatus() async {
+    if (!status.connected) return;
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     try {
-      final res = await client.getLibraryUpdateProgress();
+      final res = await activeClient.getLibraryUpdateProgress();
+      if (!_isSessionCurrent(epoch, activeClient)) return;
       _updatePollFailures = 0;
       final wasRunning = _wasLibraryUpdating;
       final changed = libraryUpdating != res.$1 ||
@@ -915,13 +1227,19 @@ class SuwayomiService extends ChangeNotifier {
         _wasLibraryUpdating = true;
         _updatePollTimer?.cancel();
         _updatePollTimer = Timer(const Duration(seconds: 2), () {
+          _updatePollTimer = null;
+          if (!_isSessionCurrent(epoch, activeClient) || !status.connected) {
+            return;
+          }
           pollLibraryUpdateStatus();
         });
       } else {
         _updatePollTimer?.cancel();
+        _updatePollTimer = null;
         if (wasRunning) {
           _wasLibraryUpdating = false;
           await Future.wait([refreshUpdates(), refreshLibrary()]);
+          if (!_isSessionCurrent(epoch, activeClient)) return;
           if (enableUpdateNotifications && Platform.isWindows) {
             final newUpdates = updates
                 .where((c) =>
@@ -951,9 +1269,11 @@ class SuwayomiService extends ChangeNotifier {
         }
       }
     } catch (e) {
+      if (!_isSessionCurrent(epoch, activeClient)) return;
       _updatePollFailures++;
       if (_updatePollFailures >= 5) {
         _updatePollTimer?.cancel();
+        _updatePollTimer = null;
         libraryUpdating = false;
         _wasLibraryUpdating = false;
         lastError = '检查书架更新进度连续失败：$e';
@@ -961,6 +1281,10 @@ class SuwayomiService extends ChangeNotifier {
       } else {
         _updatePollTimer?.cancel();
         _updatePollTimer = Timer(const Duration(seconds: 3), () {
+          _updatePollTimer = null;
+          if (!_isSessionCurrent(epoch, activeClient) || !status.connected) {
+            return;
+          }
           pollLibraryUpdateStatus();
         });
       }
@@ -968,68 +1292,171 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   Future<int> clearHistory({List<int>? chapterIds, int? mangaId}) async {
-    final cleared = await client.clearHistory(
+    _requireConnected();
+    final epoch = _connectionEpoch;
+    final activeClient = client;
+    final cleared = await activeClient.clearHistory(
       chapterIds: chapterIds,
       mangaId: mangaId,
     );
+    if (!_isSessionCurrent(epoch, activeClient)) return cleared;
     await refreshHistory();
     return cleared;
   }
 
   Future<void> toggleSourcePinned(SuwayomiSource source) async {
+    _requireConnected();
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     final next = !source.isPinned;
-    await client.setSourcePinned(source.id, next);
+    await activeClient.setSourcePinned(source.id, next);
+    if (!_isSessionCurrent(epoch, activeClient)) return;
     sources = sources
         .map((s) => s.id == source.id ? s.copyWith(isPinned: next) : s)
         .toList();
     notifyListeners();
   }
 
-  Future<void> updateAllExtensions() async {
+  Future<SuwayomiExtensionActionResult> updateAllExtensionsResult() async {
+    if (!status.connected) {
+      lastError = '未连接到服务器';
+      notifyListeners();
+      return const SuwayomiExtensionActionResult(
+        installed: false,
+        refreshed: false,
+        message: '批量更新失败：未连接到服务器',
+      );
+    }
     final targets =
         extensions.where((e) => e.hasUpdate).map((e) => e.pkgName).toList();
-    if (targets.isEmpty) return;
+    if (targets.isEmpty) {
+      return const SuwayomiExtensionActionResult(
+        installed: false,
+        refreshed: true,
+        message: '没有可更新的扩展',
+      );
+    }
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     _startRefresh();
     try {
-      await client.updateExtensionsBatch(targets);
-      await refreshBrowse();
+      await activeClient.updateExtensionsBatch(targets);
+      if (!_isSessionCurrent(epoch, activeClient)) {
+        return const SuwayomiExtensionActionResult(
+          installed: true,
+          refreshed: false,
+          message: '批量更新已取消：服务器连接已切换',
+        );
+      }
+      final refreshed = await refreshBrowse();
+      if (!_isSessionCurrent(epoch, activeClient)) {
+        return const SuwayomiExtensionActionResult(
+          installed: true,
+          refreshed: false,
+          message: '批量更新已取消：服务器连接已切换',
+        );
+      }
+      if (!refreshed) {
+        final err = browseRefreshError ?? lastError ?? '未知错误';
+        final msg = '已安装 ${targets.length} 个扩展更新，但图源/扩展列表刷新失败：$err';
+        lastError = msg;
+        final result = SuwayomiExtensionActionResult(
+          installed: true,
+          refreshed: false,
+          message: msg,
+          refreshError: err,
+        );
+        lastExtensionActionResult = result;
+        return result;
+      }
+      final result = SuwayomiExtensionActionResult(
+        installed: true,
+        refreshed: true,
+        message: '已完成 ${targets.length} 个扩展批量更新',
+      );
+      lastExtensionActionResult = result;
+      return result;
     } catch (e) {
+      if (!_isSessionCurrent(epoch, activeClient)) {
+        return const SuwayomiExtensionActionResult(
+          installed: false,
+          refreshed: false,
+          message: '批量更新已取消：服务器连接已切换',
+        );
+      }
       lastError = e.toString();
+      final result = SuwayomiExtensionActionResult(
+        installed: false,
+        refreshed: false,
+        message: '批量更新失败：$e',
+      );
+      lastExtensionActionResult = result;
+      return result;
     } finally {
-      _endLoad();
-      notifyListeners();
+      if (_isSessionCurrent(epoch, activeClient)) {
+        _endLoad();
+        notifyListeners();
+      }
     }
+  }
+
+  Future<void> updateAllExtensions() async {
+    await updateAllExtensionsResult();
   }
 
   Future<void> refreshHistory() async {
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     _startRefresh();
     try {
-      history = await client.getHistory();
+      final nextHistory = await activeClient.getHistory();
+      if (!_isSessionCurrent(epoch, activeClient)) return;
+      history = nextHistory;
     } catch (e) {
+      if (!_isSessionCurrent(epoch, activeClient)) return;
       lastError = e.toString();
     } finally {
-      _endLoad();
-      notifyListeners();
+      if (_isSessionCurrent(epoch, activeClient)) {
+        _endLoad();
+        notifyListeners();
+      }
     }
   }
 
-  Future<void> refreshBrowse({bool fetchExtensions = false}) async {
+  Future<bool> refreshBrowse({bool fetchExtensions = false}) async {
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     _startRefresh();
     try {
-      sources = await client.getSources();
+      final nextSources = await activeClient.getSources();
+      if (!_isSessionCurrent(epoch, activeClient)) return false;
+      sources = nextSources;
       if (fetchExtensions) {
-        final res = await client.fetchExtensionsWithErrors();
+        final res = await activeClient.fetchExtensionsWithErrors();
+        if (!_isSessionCurrent(epoch, activeClient)) return false;
         extensions = res.$1;
         storeErrors = res.$2;
       } else {
-        extensions = await client.getExtensions(refresh: false);
+        final nextExtensions = await activeClient.getExtensions(refresh: false);
+        if (!_isSessionCurrent(epoch, activeClient)) return false;
+        extensions = nextExtensions;
       }
-      stores = await client.getExtensionStores();
+      final nextStores = await activeClient.getExtensionStores();
+      if (!_isSessionCurrent(epoch, activeClient)) return false;
+      stores = nextStores;
+      browseRefreshError = null;
+      return true;
     } catch (e) {
-      lastError = e.toString();
+      if (!_isSessionCurrent(epoch, activeClient)) return false;
+      final err = e.toString();
+      browseRefreshError = err;
+      lastError = err;
+      return false;
     } finally {
-      _endLoad();
-      notifyListeners();
+      if (_isSessionCurrent(epoch, activeClient)) {
+        _endLoad();
+        notifyListeners();
+      }
     }
   }
 
@@ -1056,110 +1483,364 @@ class SuwayomiService extends ChangeNotifier {
   Future<String> addRepoAndFetch(String url) async {
     final trimmed = url.trim();
     if (trimmed.isEmpty) return '请输入仓库地址';
+    if (!status.connected) {
+      lastError = '未连接到服务器';
+      notifyListeners();
+      return '添加/拉取失败：未连接到服务器';
+    }
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     _startRefresh();
     try {
-      final res = await client.addExtensionStoreAndFetch(trimmed);
+      final res = await activeClient.addExtensionStoreAndFetch(trimmed);
+      if (!_isSessionCurrent(epoch, activeClient)) {
+        return '添加/拉取已取消：服务器连接已切换';
+      }
       extensions = res.$1;
       storeErrors = res.$2;
-      stores = await client.getExtensionStores();
-      sources = await client.getSources();
+      final nextStores = await activeClient.getExtensionStores();
+      if (!_isSessionCurrent(epoch, activeClient)) {
+        return '添加/拉取已取消：服务器连接已切换';
+      }
+      stores = nextStores;
+      final nextSources = await activeClient.getSources();
+      if (!_isSessionCurrent(epoch, activeClient)) {
+        return '添加/拉取已取消：服务器连接已切换';
+      }
+      sources = nextSources;
       if (storeErrors.isNotEmpty) {
         final firstErr = _formatRepoError(storeErrors.first.message);
         return '已拉取 ${extensions.length} 个扩展，但有 ${storeErrors.length} 个仓库报错：$firstErr';
       }
       return '仓库已添加并拉取完成：共 ${extensions.length} 个扩展';
     } catch (e) {
+      if (!_isSessionCurrent(epoch, activeClient)) {
+        return '添加/拉取已取消：服务器连接已切换';
+      }
       lastError = e.toString();
       return '添加/拉取失败：${_formatRepoError(e)}';
     } finally {
-      _endLoad();
-      notifyListeners();
+      if (_isSessionCurrent(epoch, activeClient)) {
+        _endLoad();
+        notifyListeners();
+      }
     }
   }
 
   Future<void> removeRepo(String indexUrl) async {
-    await client.removeExtensionStore(indexUrl);
+    _requireConnected();
+    final epoch = _connectionEpoch;
+    final activeClient = client;
+    await activeClient.removeExtensionStore(indexUrl);
+    if (!_isSessionCurrent(epoch, activeClient)) return;
     await refreshBrowse();
   }
 
-  Future<String?> changeExtension(String pkgName, String action) async {
+  Future<SuwayomiExtensionActionResult> changeExtensionResult(
+    String pkgName,
+    String action,
+  ) async {
+    if (!status.connected) {
+      lastError = '未连接到服务器';
+      notifyListeners();
+      return const SuwayomiExtensionActionResult(
+        installed: false,
+        refreshed: false,
+        message: '操作失败：未连接到服务器',
+      );
+    }
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     busyExtensionPkgs.add(pkgName);
     lastError = null;
+    browseRefreshError = null;
     notifyListeners();
     try {
-      final updated = await client.changeExtension(pkgName, action);
-      if (updated != null) {
-        final idx = extensions.indexWhere((e) => e.pkgName == pkgName);
-        if (idx >= 0) {
-          extensions = List<SuwayomiExtension>.from(extensions)
-            ..[idx] = updated;
-        }
-      } else {
-        extensions = await client.getExtensions(refresh: false);
+      final updated = await activeClient.changeExtension(pkgName, action);
+      if (!_isSessionCurrent(epoch, activeClient)) {
+        return const SuwayomiExtensionActionResult(
+          installed: true,
+          refreshed: false,
+          message: '操作已取消：服务器连接已切换',
+        );
       }
-      sources = await client.getSources();
-      busyExtensionPkgs.remove(pkgName);
-      notifyListeners();
-      final label = switch (action) {
-        'install' => '安装完成',
-        'update' => '更新完成',
-        'uninstall' => '卸载完成',
-        _ => '操作完成',
+      final verb = switch (action) {
+        'install' => '安装',
+        'update' => '更新',
+        'uninstall' => '卸载',
+        _ => '操作',
       };
-      return '${updated?.name ?? pkgName}：$label';
+      final displayName = updated?.name ?? pkgName;
+      String? refreshErr;
+      try {
+        if (updated != null) {
+          final idx = extensions.indexWhere((e) => e.pkgName == pkgName);
+          if (idx >= 0) {
+            extensions = List<SuwayomiExtension>.from(extensions)
+              ..[idx] = updated;
+          }
+        } else {
+          final nextExtensions =
+              await activeClient.getExtensions(refresh: false);
+          if (!_isSessionCurrent(epoch, activeClient)) {
+            return const SuwayomiExtensionActionResult(
+              installed: true,
+              refreshed: false,
+              message: '操作已取消：服务器连接已切换',
+            );
+          }
+          extensions = nextExtensions;
+        }
+        final nextSources = await activeClient.getSources();
+        if (!_isSessionCurrent(epoch, activeClient)) {
+          return const SuwayomiExtensionActionResult(
+            installed: true,
+            refreshed: false,
+            message: '操作已取消：服务器连接已切换',
+          );
+        }
+        sources = nextSources;
+        browseRefreshError = null;
+      } catch (e) {
+        if (!_isSessionCurrent(epoch, activeClient)) {
+          return const SuwayomiExtensionActionResult(
+            installed: true,
+            refreshed: false,
+            message: '操作已取消：服务器连接已切换',
+          );
+        }
+        refreshErr = e.toString();
+        browseRefreshError = refreshErr;
+        lastError = '已$verb $displayName，但图源/扩展列表刷新失败：$refreshErr';
+      }
+      busyExtensionPkgs.remove(pkgName);
+      final result = refreshErr != null
+          ? SuwayomiExtensionActionResult(
+              installed: true,
+              refreshed: false,
+              message: '已$verb $displayName，但图源/扩展列表刷新失败：$refreshErr',
+              refreshError: refreshErr,
+            )
+          : SuwayomiExtensionActionResult(
+              installed: true,
+              refreshed: true,
+              message: '$displayName：$verb完成',
+            );
+      lastExtensionActionResult = result;
+      notifyListeners();
+      return result;
     } catch (e) {
+      if (!_isSessionCurrent(epoch, activeClient)) {
+        return const SuwayomiExtensionActionResult(
+          installed: false,
+          refreshed: false,
+          message: '操作已取消：服务器连接已切换',
+        );
+      }
       lastError = e.toString();
       busyExtensionPkgs.remove(pkgName);
+      final result = SuwayomiExtensionActionResult(
+        installed: false,
+        refreshed: false,
+        message: '操作失败：$e',
+      );
+      lastExtensionActionResult = result;
       notifyListeners();
-      return null;
+      return result;
+    }
+  }
+
+  Future<String?> changeExtension(String pkgName, String action) async {
+    final result = await changeExtensionResult(pkgName, action);
+    return result.installed ? result.message : null;
+  }
+
+  Future<SuwayomiExtensionActionResult> convertAndInstallApkResult(
+    String apkPath,
+  ) async {
+    if (!status.connected) {
+      lastError = '未连接到服务器';
+      notifyListeners();
+      return const SuwayomiExtensionActionResult(
+        installed: false,
+        refreshed: false,
+        message: 'APK 转换失败：未连接到服务器',
+      );
+    }
+    final epoch = _connectionEpoch;
+    final activeClient = client;
+    _startRefresh();
+    try {
+      final result = await activeClient.convertAndInstallApkAsJar(apkPath);
+      if (!_isSessionCurrent(epoch, activeClient)) {
+        return const SuwayomiExtensionActionResult(
+          installed: true,
+          refreshed: false,
+          message: 'APK 转换已取消：服务器连接已切换',
+        );
+      }
+      lastJarInstall = result;
+      final refreshed = await refreshBrowse();
+      if (!_isSessionCurrent(epoch, activeClient)) {
+        return const SuwayomiExtensionActionResult(
+          installed: true,
+          refreshed: false,
+          message: 'APK 转换已取消：服务器连接已切换',
+        );
+      }
+      if (!refreshed) {
+        final err = browseRefreshError ?? lastError ?? '未知错误';
+        final msg = '已安装 ${result.jarFileName}，但图源/扩展列表刷新失败：$err';
+        lastError = msg;
+        final actionResult = SuwayomiExtensionActionResult(
+          installed: true,
+          refreshed: false,
+          message: msg,
+          refreshError: err,
+        );
+        lastExtensionActionResult = actionResult;
+        return actionResult;
+      }
+      final actionResult = SuwayomiExtensionActionResult(
+        installed: true,
+        refreshed: true,
+        message:
+            '已转换并安装 ${result.jarFileName}（${result.sourceCount} 个图源，SHA-256 ${result.sha256.substring(0, result.sha256.length.clamp(0, 12))}…）',
+      );
+      lastExtensionActionResult = actionResult;
+      return actionResult;
+    } catch (e) {
+      if (!_isSessionCurrent(epoch, activeClient)) {
+        return const SuwayomiExtensionActionResult(
+          installed: false,
+          refreshed: false,
+          message: 'APK 转换已取消：服务器连接已切换',
+        );
+      }
+      lastError = e.toString();
+      final actionResult = SuwayomiExtensionActionResult(
+        installed: false,
+        refreshed: false,
+        message: 'APK 转换失败：$e',
+      );
+      lastExtensionActionResult = actionResult;
+      return actionResult;
+    } finally {
+      if (_isSessionCurrent(epoch, activeClient)) {
+        _endLoad();
+        notifyListeners();
+      }
     }
   }
 
   Future<String> convertAndInstallApk(String apkPath) async {
+    final result = await convertAndInstallApkResult(apkPath);
+    return result.message;
+  }
+
+  Future<SuwayomiExtensionActionResult> installJarFileResult(
+    String jarPath,
+  ) async {
+    if (!status.connected) {
+      lastError = '未连接到服务器';
+      notifyListeners();
+      return const SuwayomiExtensionActionResult(
+        installed: false,
+        refreshed: false,
+        message: 'JAR 安装失败：未连接到服务器',
+      );
+    }
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     _startRefresh();
     try {
-      final result = await client.convertAndInstallApkAsJar(apkPath);
-      lastJarInstall = result;
-      await refreshBrowse();
-      return '已转换并安装 ${result.jarFileName}（${result.sourceCount} 个图源，SHA-256 ${result.sha256.substring(0, result.sha256.length.clamp(0, 12))}…）';
+      final name = await activeClient.installExternalJar(jarPath);
+      if (!_isSessionCurrent(epoch, activeClient)) {
+        return const SuwayomiExtensionActionResult(
+          installed: true,
+          refreshed: false,
+          message: 'JAR 安装已取消：服务器连接已切换',
+        );
+      }
+      final refreshed = await refreshBrowse();
+      if (!_isSessionCurrent(epoch, activeClient)) {
+        return const SuwayomiExtensionActionResult(
+          installed: true,
+          refreshed: false,
+          message: 'JAR 安装已取消：服务器连接已切换',
+        );
+      }
+      if (!refreshed) {
+        final err = browseRefreshError ?? lastError ?? '未知错误';
+        final msg = '已安装 $name，但图源/扩展列表刷新失败：$err';
+        lastError = msg;
+        final actionResult = SuwayomiExtensionActionResult(
+          installed: true,
+          refreshed: false,
+          message: msg,
+          refreshError: err,
+        );
+        lastExtensionActionResult = actionResult;
+        return actionResult;
+      }
+      final actionResult = SuwayomiExtensionActionResult(
+        installed: true,
+        refreshed: true,
+        message: '已安装通用扩展 JAR：$name',
+      );
+      lastExtensionActionResult = actionResult;
+      return actionResult;
     } catch (e) {
+      if (!_isSessionCurrent(epoch, activeClient)) {
+        return const SuwayomiExtensionActionResult(
+          installed: false,
+          refreshed: false,
+          message: 'JAR 安装已取消：服务器连接已切换',
+        );
+      }
       lastError = e.toString();
-      return 'APK 转换失败：$e';
+      final actionResult = SuwayomiExtensionActionResult(
+        installed: false,
+        refreshed: false,
+        message: 'JAR 安装失败：$e',
+      );
+      lastExtensionActionResult = actionResult;
+      return actionResult;
     } finally {
-      _endLoad();
-      notifyListeners();
+      if (_isSessionCurrent(epoch, activeClient)) {
+        _endLoad();
+        notifyListeners();
+      }
     }
   }
 
   Future<String> installJarFile(String jarPath) async {
-    _startRefresh();
-    try {
-      final name = await client.installExternalJar(jarPath);
-      await refreshBrowse();
-      return '已安装通用扩展 JAR：$name';
-    } catch (e) {
-      lastError = e.toString();
-      return 'JAR 安装失败：$e';
-    } finally {
-      _endLoad();
-      notifyListeners();
-    }
+    final result = await installJarFileResult(jarPath);
+    return result.message;
   }
 
   Future<JarExportResult> exportExtensionToJar(
     String pkgName, {
     String? savePath,
   }) async {
-    final exported = await client.exportExtensionJar(pkgName);
-    if (savePath != null && savePath.isNotEmpty) {
-      await client.downloadExtensionJar(exported.downloadUrl, savePath);
+    _requireConnected();
+    final epoch = _connectionEpoch;
+    final activeClient = client;
+    final exported = await activeClient.exportExtensionJar(pkgName);
+    if (savePath != null &&
+        savePath.isNotEmpty &&
+        _isSessionCurrent(epoch, activeClient)) {
+      await activeClient.downloadExtensionJar(exported.downloadUrl, savePath);
     }
     return exported;
   }
 
   Future<void> refreshDownloads({bool background = false}) async {
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     try {
-      final res = await client.getDownloadStatus();
+      final res = await activeClient.getDownloadStatus();
+      if (!_isSessionCurrent(epoch, activeClient)) return;
       final diff = _compareQueue(res.$2);
       if (background && !diff.changed && downloaderRunning == res.$1) return;
       downloaderRunning = res.$1;
@@ -1174,6 +1855,7 @@ class SuwayomiService extends ChangeNotifier {
         notifyListeners();
       }
     } catch (e) {
+      if (!_isSessionCurrent(epoch, activeClient)) return;
       lastError = e.toString();
       notifyListeners();
     }
@@ -1182,7 +1864,9 @@ class SuwayomiService extends ChangeNotifier {
   Future<void> refreshDownloadedChapters() {
     final existing = _downloadedChaptersInFlight;
     if (existing != null) return existing;
-    final future = _doRefreshDownloadedChapters();
+    final epoch = _connectionEpoch;
+    final activeClient = client;
+    final future = _doRefreshDownloadedChapters(epoch, activeClient);
     _downloadedChaptersInFlight = future;
     return future.whenComplete(() {
       if (identical(_downloadedChaptersInFlight, future)) {
@@ -1191,22 +1875,32 @@ class SuwayomiService extends ChangeNotifier {
     });
   }
 
-  Future<void> _doRefreshDownloadedChapters() async {
+  Future<void> _doRefreshDownloadedChapters(
+    int epoch,
+    SuwayomiClient activeClient,
+  ) async {
     try {
-      downloadedChapters = await client.getDownloadedChapters();
+      final chapters = await activeClient.getDownloadedChapters();
+      if (!_isSessionCurrent(epoch, activeClient)) return;
+      downloadedChapters = chapters;
       notifyListeners();
     } catch (e) {
+      if (!_isSessionCurrent(epoch, activeClient)) return;
       LogManager.addLog(LogLevel.warning, 'Suwayomi', '拉取已下载章节失败: $e');
     }
   }
 
   Future<void> refreshDownloadSettings() async {
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     try {
-      final res = await client.getDownloadSettings();
+      final res = await activeClient.getDownloadSettings();
+      if (!_isSessionCurrent(epoch, activeClient)) return;
       backendDownloadsPath = res.$1;
       backendDownloadAsCbz = res.$2;
       notifyListeners();
     } catch (e) {
+      if (!_isSessionCurrent(epoch, activeClient)) return;
       LogManager.addLog(LogLevel.warning, 'Suwayomi', '读取下载设置失败: $e');
     }
   }
@@ -1215,18 +1909,26 @@ class SuwayomiService extends ChangeNotifier {
     String? downloadsPath,
     bool? downloadAsCbz,
   }) async {
-    final res = await client.updateDownloadSettings(
+    _requireConnected();
+    final epoch = _connectionEpoch;
+    final activeClient = client;
+    final res = await activeClient.updateDownloadSettings(
       downloadsPath: downloadsPath,
       downloadAsCbz: downloadAsCbz,
     );
+    if (!_isSessionCurrent(epoch, activeClient)) return;
     backendDownloadsPath = res.$1;
     backendDownloadAsCbz = res.$2;
     notifyListeners();
   }
 
   Future<void> enqueueDownloads(List<int> chapterIds) async {
+    _requireConnected();
     if (chapterIds.isEmpty) return;
-    final res = await client.enqueueDownloads(chapterIds);
+    final epoch = _connectionEpoch;
+    final activeClient = client;
+    final res = await activeClient.enqueueDownloads(chapterIds);
+    if (!_isSessionCurrent(epoch, activeClient)) return;
     downloaderRunning = res.$1;
     downloadQueue = res.$2;
     notifyListeners();
@@ -1234,28 +1936,44 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   Future<void> dequeueDownload(int chapterId) async {
-    final res = await client.dequeueDownload(chapterId);
+    _requireConnected();
+    final epoch = _connectionEpoch;
+    final activeClient = client;
+    final res = await activeClient.dequeueDownload(chapterId);
+    if (!_isSessionCurrent(epoch, activeClient)) return;
     downloaderRunning = res.$1;
     downloadQueue = res.$2;
     notifyListeners();
   }
 
   Future<void> reorderDownload(int chapterId, int to) async {
-    final res = await client.reorderChapterDownload(chapterId, to);
+    _requireConnected();
+    final epoch = _connectionEpoch;
+    final activeClient = client;
+    final res = await activeClient.reorderChapterDownload(chapterId, to);
+    if (!_isSessionCurrent(epoch, activeClient)) return;
     downloaderRunning = res.$1;
     downloadQueue = res.$2;
     notifyListeners();
   }
 
   Future<void> deleteDownloadedChapters(List<int> chapterIds) async {
+    _requireConnected();
     if (chapterIds.isEmpty) return;
-    await client.deleteDownloadedChapters(chapterIds);
+    final epoch = _connectionEpoch;
+    final activeClient = client;
+    await activeClient.deleteDownloadedChapters(chapterIds);
+    if (!_isSessionCurrent(epoch, activeClient)) return;
     downloadVersion++;
     await refreshDownloadedChapters();
   }
 
   Future<void> startDownloader() async {
-    final res = await client.startDownloader();
+    _requireConnected();
+    final epoch = _connectionEpoch;
+    final activeClient = client;
+    final res = await activeClient.startDownloader();
+    if (!_isSessionCurrent(epoch, activeClient)) return;
     downloaderRunning = res.$1;
     downloadQueue = res.$2;
     notifyListeners();
@@ -1263,14 +1981,22 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   Future<void> stopDownloader() async {
-    final res = await client.stopDownloader();
+    _requireConnected();
+    final epoch = _connectionEpoch;
+    final activeClient = client;
+    final res = await activeClient.stopDownloader();
+    if (!_isSessionCurrent(epoch, activeClient)) return;
     downloaderRunning = res.$1;
     downloadQueue = res.$2;
     notifyListeners();
   }
 
   Future<void> clearDownloader() async {
-    final res = await client.clearDownloader();
+    _requireConnected();
+    final epoch = _connectionEpoch;
+    final activeClient = client;
+    final res = await activeClient.clearDownloader();
+    if (!_isSessionCurrent(epoch, activeClient)) return;
     downloaderRunning = res.$1;
     downloadQueue = res.$2;
     notifyListeners();
@@ -1400,10 +2126,12 @@ class SuwayomiService extends ChangeNotifier {
     int mangaId,
     double chapterNumber,
   ) async {
-    if (incognitoMode || chapterNumber <= 0) return;
+    if (!status.connected || incognitoMode || chapterNumber <= 0) return;
     if (isMangaHiddenLocked(mangaId)) return;
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     try {
-      final data = await client.execute(
+      final data = await activeClient.execute(
         '''
         query MangaTrackProgress(\$id: Int!) {
           manga(id: \$id) {
@@ -1418,16 +2146,18 @@ class SuwayomiService extends ChangeNotifier {
         ''',
         variables: {'id': mangaId},
       );
+      if (!_isSessionCurrent(epoch, activeClient)) return;
       final nodes =
           ((data['manga'] as Map<String, dynamic>?)?['trackRecords']
                   as Map<String, dynamic>?)?['nodes'] as List<dynamic>? ??
               const [];
       for (final item in nodes) {
+        if (!_isSessionCurrent(epoch, activeClient)) return;
         final record = item as Map<String, dynamic>;
         final id = (record['id'] as num?)?.toInt();
         final last = (record['lastChapterRead'] as num?)?.toDouble() ?? 0;
         if (id == null || chapterNumber <= last) continue;
-        await client.execute(
+        await activeClient.execute(
           '''
           mutation UpdateTrack(\$input: UpdateTrackInput!) {
             updateTrack(input: \$input) {
@@ -1446,12 +2176,25 @@ class SuwayomiService extends ChangeNotifier {
     } catch (_) {}
   }
 
+  void reportProgressSaveFailure(Object error) {
+    lastError = '阅读进度保存失败，翻页或退出阅读器时会再次提交。$error';
+    notifyListeners();
+  }
+
+  void reportChapterSaveFailure(Object error) {
+    lastError = '未确认已读状态，已保留下载。再次阅读末页可重试。$error';
+    notifyListeners();
+  }
+
   Future<void> handleChaptersMarkedRead(
     List<SuwayomiChapter> chapters, {
     required bool manual,
     List<SuwayomiChapter>? deleteTargetsOverride,
   }) async {
+    if (!status.connected) return;
     if (chapters.isEmpty && (deleteTargetsOverride?.isEmpty ?? true)) return;
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     final shouldDelete = (manual && downloadDeleteOnManualRead) ||
         (!manual && downloadAutoDeleteMode > 0);
     if (shouldDelete) {
@@ -1464,12 +2207,14 @@ class SuwayomiService extends ChangeNotifier {
           .toList();
       if (ids.isNotEmpty) {
         try {
-          await client.deleteDownloadedChapters(ids);
+          await activeClient.deleteDownloadedChapters(ids);
+          if (!_isSessionCurrent(epoch, activeClient)) return;
           downloadVersion++;
           await refreshDownloadedChapters();
         } catch (_) {}
       }
     }
+    if (!_isSessionCurrent(epoch, activeClient)) return;
     final shouldSyncTrack = !incognitoMode &&
         ((manual && trackSyncOnManualRead) ||
             (!manual && trackAutoSyncAfterRead));
@@ -1481,6 +2226,7 @@ class SuwayomiService extends ChangeNotifier {
         if (ch.chapterNumber > prev) maxByManga[ch.mangaId] = ch.chapterNumber;
       }
       for (final entry in maxByManga.entries) {
+        if (!_isSessionCurrent(epoch, activeClient)) return;
         await syncMangaTrackersProgress(entry.key, entry.value);
       }
     }
@@ -1490,7 +2236,9 @@ class SuwayomiService extends ChangeNotifier {
     List<SuwayomiChapter> sortedChapters,
     int currentIndex,
   ) async {
-    if (downloadReadAheadCount <= 0 || incognitoMode) return;
+    if (!status.connected || downloadReadAheadCount <= 0 || incognitoMode) {
+      return;
+    }
     final ids = <int>[];
     for (var i = currentIndex + 1;
         i < sortedChapters.length && ids.length < downloadReadAheadCount;
@@ -1507,15 +2255,19 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   Future<void> applyPostAddToLibraryAutomation(int mangaId) async {
+    if (!status.connected) return;
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     final defaultCatId = libraryDefaultCategoryId;
     if (defaultCatId != null && categories.any((c) => c.id == defaultCatId)) {
       try {
-        await client.updateMangaCategories(mangaId, [defaultCatId]);
+        await activeClient.updateMangaCategories(mangaId, [defaultCatId]);
       } catch (_) {}
     }
+    if (!_isSessionCurrent(epoch, activeClient)) return;
     if (libraryAutoFetchOnAdd) {
       try {
-        await client.getMangaDetail(mangaId, refreshFromSource: true);
+        await activeClient.getMangaDetail(mangaId, refreshFromSource: true);
       } catch (_) {}
     }
   }
@@ -1635,7 +2387,9 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   Future<String> runLocalAutoBackup({bool force = false}) async {
-    if (!status.connected) throw StateError('未连接后端');
+    _requireConnected();
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     final now = DateTime.now();
     if (!force && autoBackupHours > 0 && lastAutoBackupMs > 0) {
       final elapsedHours =
@@ -1649,8 +2403,14 @@ class SuwayomiService extends ChangeNotifier {
     final fileName =
         'auto_${now.year}${pad(now.month)}${pad(now.day)}_${pad(now.hour)}${pad(now.minute)}${pad(now.second)}.tachibk';
     final savePath = '${dir.path}${Platform.pathSeparator}$fileName';
-    final url = await client.createBackupUrl();
-    await client.downloadBackupFile(url, savePath);
+    final url = await activeClient.createBackupUrl();
+    if (!_isSessionCurrent(epoch, activeClient)) {
+      throw StateError('服务器连接已切换');
+    }
+    await activeClient.downloadBackupFile(url, savePath);
+    if (!_isSessionCurrent(epoch, activeClient)) {
+      throw StateError('服务器连接已切换');
+    }
     // Keep only latest 5 auto backups
     final autoName = RegExp(r'^auto_\d{8}_\d{6}\.tachibk$');
     final files = dir
@@ -1672,11 +2432,72 @@ class SuwayomiService extends ChangeNotifier {
   }
 
   // ---- Advanced ----
+  Future<void> _syncUserAgentToBackend({
+    required int epoch,
+    required SuwayomiClient activeClient,
+    bool notify = true,
+  }) async {
+    try {
+      await activeClient.setDefaultUserAgent(
+        userAgent: customUserAgent,
+        forceOverride: forceOverrideUserAgent,
+      );
+      if (!_isSessionCurrent(epoch, activeClient)) return;
+      if (lastUserAgentSyncError != null) {
+        lastUserAgentSyncError = null;
+        if (notify) notifyListeners();
+      }
+    } catch (e) {
+      if (!_isSessionCurrent(epoch, activeClient)) return;
+      lastUserAgentSyncError = e.toString();
+      LogManager.addLog(
+        LogLevel.warning,
+        'Suwayomi',
+        '同步自定义 User-Agent 到后端失败: $e',
+      );
+      if (notify) notifyListeners();
+    }
+  }
+
   Future<void> setCustomUserAgent(String value) async {
     customUserAgent = value.trim();
+    customGlobalUA = customUserAgent;
     client.customUserAgent = customUserAgent;
+    final epoch = _connectionEpoch;
+    final activeClient = client;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('suwayomi_custom_user_agent', customUserAgent);
+    if (!_isSessionCurrent(epoch, activeClient)) return;
+    if (status.connected) {
+      await _syncUserAgentToBackend(
+        epoch: epoch,
+        activeClient: activeClient,
+        notify: false,
+      );
+      if (!_isSessionCurrent(epoch, activeClient)) return;
+    } else {
+      lastUserAgentSyncError = null;
+    }
+    notifyListeners();
+  }
+
+  Future<void> setForceOverrideUserAgent(bool value) async {
+    forceOverrideUserAgent = value;
+    final epoch = _connectionEpoch;
+    final activeClient = client;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('suwayomi_force_override_user_agent', value);
+    if (!_isSessionCurrent(epoch, activeClient)) return;
+    if (status.connected) {
+      await _syncUserAgentToBackend(
+        epoch: epoch,
+        activeClient: activeClient,
+        notify: false,
+      );
+      if (!_isSessionCurrent(epoch, activeClient)) return;
+    } else {
+      lastUserAgentSyncError = null;
+    }
     notifyListeners();
   }
 
@@ -1726,12 +2547,7 @@ class SuwayomiService extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
-    _progressTimer?.cancel();
-    _downloadSub?.cancel();
-    _downloadPollTimer?.cancel();
-    _wsReconnectTimer?.cancel();
-    _updatePollTimer?.cancel();
-    _maintenanceTimer?.cancel();
+    _cancelSessionBackgroundWork();
     super.dispose();
   }
 }

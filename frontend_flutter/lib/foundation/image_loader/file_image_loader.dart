@@ -3,6 +3,8 @@ import 'dart:io' show Platform;
 import 'dart:ui';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:pica_comic/foundation/image_loader/avif_decoder.dart';
+import 'package:pica_comic/foundation/log.dart';
 import 'package:pica_comic/network/download.dart';
 
 class FileImageProvider extends ImageProvider<FileImageProvider> {
@@ -47,6 +49,20 @@ class FileImageProvider extends ImageProvider<FileImageProvider> {
       // characters outside the system code page. dart:io reads via
       // wide-character APIs with long-path support, so load bytes manually.
       final bytes = await file.readAsBytes();
+      if (isAvifBytes(bytes)) {
+        try {
+          return await decodeAvifToCodec(bytes);
+        } catch (avifError) {
+          final msg =
+              '本地 AVIF 解码失败 (${file.path}, ${bytes.length}B): $avifError';
+          LogManager.addLog(LogLevel.error, 'AVIF', msg);
+          try {
+            return await decode(await ImmutableBuffer.fromUint8List(bytes));
+          } catch (fallbackError) {
+            throw Exception('$msg (引擎回退错误: $fallbackError)');
+          }
+        }
+      }
       return decode(await ImmutableBuffer.fromUint8List(bytes));
     }
     return decode(await ImmutableBuffer.fromFilePath(file.path));

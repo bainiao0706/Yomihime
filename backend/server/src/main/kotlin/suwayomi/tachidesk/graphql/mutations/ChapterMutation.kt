@@ -35,6 +35,7 @@ import suwayomi.tachidesk.manga.model.table.ChapterUserTable
 import suwayomi.tachidesk.manga.model.table.getWithUserData
 import suwayomi.tachidesk.server.JavalinSetup.future
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.time.Instant
 import java.util.concurrent.CompletableFuture
 
@@ -480,6 +481,7 @@ class ChapterMutation {
         val clientMutationId: String? = null,
         val chapterId: Int,
         val format: String? = null,
+        val skipProgressSync: Boolean? = null,
     ) {
         fun toParams(): Map<String, String> =
             buildMap {
@@ -507,7 +509,8 @@ class ChapterMutation {
 
         return future {
             var chapter = getChapterDownloadReadyById(userId, chapterId)
-            val syncResult = KoreaderSyncService.checkAndPullProgress(userId, chapter.id)
+            val syncResult =
+                if (input.skipProgressSync == true) null else KoreaderSyncService.checkAndPullProgress(userId, chapter.id)
             var syncConflictInfo: SyncConflictInfoType? = null
 
             if (syncResult != null) {
@@ -538,11 +541,12 @@ class ChapterMutation {
                     )
             }
 
+            val pageParams = buildChapterPageParams(paramsMap, chapter)
             val params =
                 buildString {
-                    if (paramsMap.isNotEmpty()) {
+                    if (pageParams.isNotEmpty()) {
                         append("?")
-                        paramsMap.entries.forEach { entry ->
+                        pageParams.entries.forEach { entry ->
                             if (length > 1) {
                                 append("&")
                             }
@@ -555,10 +559,7 @@ class ChapterMutation {
 
             FetchChapterPagesPayload(
                 clientMutationId = clientMutationId,
-                pages =
-                    List(chapter.pageCount) { index ->
-                        "/api/v1/manga/${chapter.mangaId}/chapter/${chapter.index}/page/${index}$params"
-                    },
+                pages = buildChapterPageUrls(chapter, params),
                 chapter =
                     ChapterType(
                         transaction {
@@ -572,5 +573,31 @@ class ChapterMutation {
                 syncConflict = syncConflictInfo,
             )
         }
+    }
+
+    internal companion object {
+        fun buildChapterPageParams(
+            baseParams: Map<String, String>,
+            chapter: suwayomi.tachidesk.manga.model.dataclass.ChapterDataClass,
+        ): Map<String, String> =
+            buildMap {
+                putAll(baseParams)
+                put("chapterId", chapter.id.toString())
+                val urlHash =
+                    MessageDigest
+                        .getInstance("SHA-256")
+                        .digest(chapter.url.toByteArray(Charsets.UTF_8))
+                        .joinToString("") { "%02x".format(it) }
+                        .take(12)
+                put("v", "${chapter.fetchedAt}-${chapter.pageCount}-$urlHash")
+            }
+
+        fun buildChapterPageUrls(
+            chapter: suwayomi.tachidesk.manga.model.dataclass.ChapterDataClass,
+            querySuffix: String,
+        ): List<String> =
+            List(chapter.pageCount.coerceAtLeast(0)) { index ->
+                "/api/v1/manga/${chapter.mangaId}/chapter/${chapter.index}/page/$index$querySuffix"
+            }
     }
 }

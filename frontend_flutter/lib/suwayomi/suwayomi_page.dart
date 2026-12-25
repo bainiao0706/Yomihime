@@ -32,6 +32,86 @@ import 'package:pica_comic/utils/show_blurred_dialog.dart';
 Map<String, String> _sameOriginHeaders(SuwayomiService service, String url) =>
     service.client.authHeadersForUrl(url);
 
+/// Resolution result when opening a specific Suwayomi chapter (e.g. from history).
+class HistoryChapterResolution {
+  const HistoryChapterResolution({
+    required this.chapters,
+    required this.refreshed,
+    this.chapter,
+    this.ep,
+    this.initialPage,
+  });
+
+  final List<SuwayomiChapter> chapters;
+  final bool refreshed;
+  final SuwayomiChapter? chapter;
+  final int? ep;
+  final int? initialPage;
+
+  bool get found => chapter != null && ep != null && ep! > 0;
+}
+
+int _clampChapterInitialPage(SuwayomiChapter chapter) {
+  final page = chapter.lastPageRead + 1;
+  if (page < 1) return 1;
+  if (chapter.pageCount > 0 && page > chapter.pageCount) {
+    return chapter.pageCount;
+  }
+  return page;
+}
+
+List<SuwayomiChapter> _sortChaptersBySourceOrder(
+  List<SuwayomiChapter> chapters,
+) {
+  return List<SuwayomiChapter>.from(chapters)
+    ..sort((a, b) => a.sourceOrder.compareTo(b.sourceOrder));
+}
+
+/// Resolves [targetChapterId] within [initialChapters] sorted by `sourceOrder`.
+///
+/// If the chapter is missing initially, [refreshChapters] is called exactly
+/// once (typically with `refreshFromSource: true`) and searched again.
+/// If it is still missing or the list is empty, returns a not-found result
+/// (`found == false`) instead of silently falling back to chapter 1.
+Future<HistoryChapterResolution> resolveHistoryChapterTarget({
+  required int targetChapterId,
+  required List<SuwayomiChapter> initialChapters,
+  required Future<List<SuwayomiChapter>> Function() refreshChapters,
+}) async {
+  final initialSorted = _sortChaptersBySourceOrder(initialChapters);
+  final initialIndex = initialSorted.indexWhere((e) => e.id == targetChapterId);
+  if (initialIndex >= 0) {
+    final matched = initialSorted[initialIndex];
+    return HistoryChapterResolution(
+      chapters: initialSorted,
+      refreshed: false,
+      chapter: matched,
+      ep: initialIndex + 1,
+      initialPage: _clampChapterInitialPage(matched),
+    );
+  }
+
+  final refreshedChapters = await refreshChapters();
+  final refreshedSorted = _sortChaptersBySourceOrder(refreshedChapters);
+  final refreshedIndex =
+      refreshedSorted.indexWhere((e) => e.id == targetChapterId);
+  if (refreshedIndex >= 0) {
+    final matched = refreshedSorted[refreshedIndex];
+    return HistoryChapterResolution(
+      chapters: refreshedSorted,
+      refreshed: true,
+      chapter: matched,
+      ep: refreshedIndex + 1,
+      initialPage: _clampChapterInitialPage(matched),
+    );
+  }
+
+  return HistoryChapterResolution(
+    chapters: refreshedSorted,
+    refreshed: true,
+  );
+}
+
 void _showSafeSnack(BuildContext context, String msg) {
   if (!context.mounted) return;
   if (Scaffold.maybeOf(context) != null) {
@@ -447,9 +527,12 @@ class _SuwayomiPageState extends State<SuwayomiPage>
     );
     final path = res?.files.single.path;
     if (path == null || path.isEmpty) return;
-    final msg = await service.convertAndInstallApk(path);
+    final result = await service.convertAndInstallApkResult(path);
     if (!mounted) return;
-    setState(() => _jarNotice = msg);
+    setState(() => _jarNotice = result.message);
+    if (result.needsRefreshRetry) {
+      _showExtensionActionSnack(result);
+    }
   }
 
   Future<void> _pickAndInstallJar() async {
@@ -459,9 +542,12 @@ class _SuwayomiPageState extends State<SuwayomiPage>
     );
     final path = res?.files.single.path;
     if (path == null || path.isEmpty) return;
-    final msg = await service.installJarFile(path);
+    final result = await service.installJarFileResult(path);
     if (!mounted) return;
-    setState(() => _jarNotice = msg);
+    setState(() => _jarNotice = result.message);
+    if (result.needsRefreshRetry) {
+      _showExtensionActionSnack(result);
+    }
   }
 
   Future<void> _exportJar(String pkgName) async {
@@ -604,6 +690,37 @@ class _SuwayomiPageState extends State<SuwayomiPage>
   void _showSnack(String msg) {
     if (!mounted) return;
     _showSafeSnack(context, msg);
+  }
+
+  void _showExtensionActionSnack(SuwayomiExtensionActionResult result) {
+    if (!mounted) return;
+    if (!result.needsRefreshRetry) {
+      _showSnack(result.message);
+      return;
+    }
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null || Scaffold.maybeOf(context) == null) return;
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(result.message),
+        duration: const Duration(seconds: 6),
+        action: SnackBarAction(
+          label: '重试刷新',
+          onPressed: () {
+            unawaited(
+              service.refreshBrowse().then((ok) {
+                if (!mounted) return;
+                _showSnack(
+                  ok
+                      ? '图源/扩展列表已刷新'
+                      : '刷新失败：${service.browseRefreshError ?? service.lastError ?? '请稍后重试'}',
+                );
+              }),
+            );
+          },
+        ),
+      ),
+    );
   }
 
   void _pruneSelections() {
@@ -2490,12 +2607,33 @@ class _SuwayomiPageState extends State<SuwayomiPage>
     try {
       final detail = await service.client
           .getMangaDetail(manga.id, refreshFromSource: false);
-      final sorted = List<SuwayomiChapter>.from(detail.$2)
-        ..sort((a, b) => a.sourceOrder.compareTo(b.sourceOrder));
-      final ep = sorted.indexWhere((e) => e.id == ch.id) + 1;
-      final data = SuwayomiReadingData(manga: detail.$1, chapters: sorted);
+      var latestManga = detail.$1;
+      final resolution = await resolveHistoryChapterTarget(
+        targetChapterId: ch.id,
+        initialChapters: detail.$2,
+        refreshChapters: () async {
+          final refreshed = await service.client
+              .getMangaDetail(manga.id, refreshFromSource: true);
+          latestManga = refreshed.$1;
+          return refreshed.$2;
+        },
+      );
+      if (!mounted) return;
+      if (!resolution.found) {
+        _showSnack('该历史章节已不存在，已为你打开漫画目录');
+        _openManga(latestManga);
+        return;
+      }
+      final data = SuwayomiReadingData(
+        manga: latestManga,
+        chapters: resolution.chapters,
+      );
       App.globalTo(
-        () => ComicReadingPage(data, ch.lastPageRead + 1, ep > 0 ? ep : 1),
+        () => ComicReadingPage(
+          data,
+          resolution.initialPage!,
+          resolution.ep!,
+        ),
       );
     } catch (e) {
       _showSnack('打开章节失败：$e');
@@ -4943,8 +5081,9 @@ class _SuwayomiPageState extends State<SuwayomiPage>
                 onPressed: service.loading || updateCount == 0
                     ? null
                     : () async {
-                        await service.updateAllExtensions();
-                        _showSnack('已发起 $updateCount 个扩展批量更新');
+                        final result =
+                            await service.updateAllExtensionsResult();
+                        _showExtensionActionSnack(result);
                       },
               ),
             ],
@@ -5096,10 +5235,10 @@ class _SuwayomiPageState extends State<SuwayomiPage>
                                       ),
                                     ),
                                     onPressed: () async {
-                                      final msg = await service.changeExtension(
-                                          ext.pkgName, 'update');
-                                      _showSnack(
-                                          msg ?? '更新失败：${service.lastError}');
+                                      final result =
+                                          await service.changeExtensionResult(
+                                              ext.pkgName, 'update');
+                                      _showExtensionActionSnack(result);
                                     },
                                     child: const Text('更新'),
                                   ),
@@ -5133,11 +5272,10 @@ class _SuwayomiPageState extends State<SuwayomiPage>
                                         ),
                                       ),
                                       onPressed: () async {
-                                        final msg =
-                                            await service.changeExtension(
+                                        final result =
+                                            await service.changeExtensionResult(
                                                 ext.pkgName, 'uninstall');
-                                        _showSnack(msg ??
-                                            '卸载失败：${service.lastError}');
+                                        _showExtensionActionSnack(result);
                                       },
                                       child: const Text('卸载'),
                                     ),
@@ -5151,10 +5289,10 @@ class _SuwayomiPageState extends State<SuwayomiPage>
                                       ),
                                     ),
                                     onPressed: () async {
-                                      final msg = await service.changeExtension(
-                                          ext.pkgName, 'install');
-                                      _showSnack(
-                                          msg ?? '安装失败：${service.lastError}');
+                                      final result =
+                                          await service.changeExtensionResult(
+                                              ext.pkgName, 'install');
+                                      _showExtensionActionSnack(result);
                                     },
                                     child: const Text('安装'),
                                   ),
@@ -6413,7 +6551,9 @@ class _SuwayomiMigrateMangaPageState extends State<SuwayomiMigrateMangaPage> {
     _removeSource = removeSource;
     setState(() => _migrating = true);
     try {
-      final res = await service.client.migrateManga(
+      final client = service.client;
+      var missing = const <String>[];
+      final res = await client.migrateManga(
         sourceMangaId: widget.sourceManga.id,
         targetMangaId: target.id,
         copyCategories: copyCategories,
@@ -6422,16 +6562,58 @@ class _SuwayomiMigrateMangaPageState extends State<SuwayomiMigrateMangaPage> {
         copyBookmarks: copyBookmarks,
         copyTrackRecords: copyTracks,
         removeSourceFromLibrary: removeSource,
+        onUnmatchedChapters: (names) => missing = names,
       );
+      if (!mounted) return;
+      if (!identical(client, service.client)) {
+        Navigator.pop(context);
+        return;
+      }
+      var summary = '迁移完成：分类 ${res.$2} 个 · 章节 ${res.$3} 话 · 追踪 ${res.$4} 条';
+      if (missing.isNotEmpty) {
+        final remove = await showBlurredDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: Text('有 ${missing.length} 话未迁移'),
+            content: SizedBox(
+              width: 400,
+              child: SingleChildScrollView(
+                child: Text('已复制 ${res.$3} 话。以下章节的阅读进度或书签仅保留在原书中。\n\n'
+                    '${missing.join('\n')}'),
+              ),
+            ),
+            actions: [
+              if (removeSource)
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, true),
+                  child: const Text('仍将原书移出书架'),
+                ),
+              FilledButton(
+                autofocus: true,
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('保留原书'),
+              ),
+            ],
+          ),
+        );
+        if (!mounted) return;
+        if (!identical(client, service.client)) {
+          Navigator.pop(context);
+          return;
+        }
+        summary = '部分迁移完成，原书已保留';
+        if (remove == true && removeSource) {
+          try {
+            await client.setMangaInLibrary(widget.sourceManga.id, false);
+            summary = '部分迁移完成，原书已移出书架';
+          } catch (e) {
+            summary = '部分迁移完成，无法确认原书是否已移出：$e';
+          }
+        }
+      }
       await service.refreshLibrary();
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            '迁移完成：分类 ${res.$2} 个 · 章节 ${res.$3} 话 · 追踪 ${res.$4} 条',
-          ),
-        ),
-      );
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(summary)));
       Navigator.pop(context, res.$1);
     } catch (e) {
       if (!mounted) return;
@@ -7101,18 +7283,46 @@ class _SuwayomiMangaDetailPageState extends State<SuwayomiMangaDetailPage> {
     if (mounted) setState(() => _loading = false);
   }
 
-  void _openInNativeReader(SuwayomiChapter chapter) {
-    final sorted = List<SuwayomiChapter>.from(_chapters)
-      ..sort((a, b) => a.sourceOrder.compareTo(b.sourceOrder));
-    final ep = sorted.indexWhere((c) => c.id == chapter.id) + 1;
-    final data = SuwayomiReadingData(manga: _manga, chapters: sorted);
-    App.globalTo(
-      () => ComicReadingPage(
-        data,
-        chapter.lastPageRead + 1,
-        ep > 0 ? ep : 1,
-      ),
-    );
+  Future<void> _openInNativeReader(SuwayomiChapter chapter) async {
+    try {
+      var latestManga = _manga;
+      final resolution = await resolveHistoryChapterTarget(
+        targetChapterId: chapter.id,
+        initialChapters: _chapters,
+        refreshChapters: () async {
+          final refreshed = await service.client
+              .getMangaDetail(_manga.id, refreshFromSource: true);
+          latestManga = refreshed.$1;
+          return refreshed.$2;
+        },
+      );
+      if (!mounted) return;
+      if (resolution.refreshed) {
+        setState(() {
+          _manga = latestManga;
+          _chapters = resolution.chapters;
+        });
+      }
+      if (!resolution.found) {
+        _showSafeSnack(context, '该历史章节已不存在');
+        return;
+      }
+      final data = SuwayomiReadingData(
+        manga: latestManga,
+        chapters: resolution.chapters,
+      );
+      App.globalTo(
+        () => ComicReadingPage(
+          data,
+          resolution.initialPage!,
+          resolution.ep!,
+        ),
+      );
+    } catch (e) {
+      if (mounted) {
+        _showSafeSnack(context, '打开章节失败：$e');
+      }
+    }
   }
 
   Future<void> _editNote() async {
@@ -7370,7 +7580,7 @@ class _SuwayomiMangaDetailPageState extends State<SuwayomiMangaDetailPage> {
     if (action == null || !mounted) return;
     switch (action) {
       case 'read':
-        _openInNativeReader(ch);
+        await _openInNativeReader(ch);
       case 'toggle_read':
         await _markChaptersRead([ch], !ch.isRead);
       case 'prev_all_read':

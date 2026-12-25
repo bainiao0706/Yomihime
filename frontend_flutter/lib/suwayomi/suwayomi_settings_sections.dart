@@ -10,6 +10,7 @@ import 'suwayomi_data_storage_page.dart' show pickSuwayomiDownloadsDirectory;
 import 'suwayomi_kosync_page.dart';
 import 'suwayomi_models.dart';
 import 'suwayomi_nav_order_dialog.dart';
+import 'suwayomi_process.dart';
 import 'suwayomi_server_settings_page.dart';
 import 'suwayomi_service.dart';
 import 'suwayomi_tracker_page.dart';
@@ -195,13 +196,14 @@ class _SuwayomiBackendSyncSettingsSectionState
       });
 
   Widget _field(TextEditingController controller, String label,
-          {bool obscure = false, Widget? suffix}) =>
+          {bool obscure = false, String? hintText, Widget? suffix}) =>
       TextField(
         controller: controller,
         enabled: !busy,
         obscureText: obscure,
         decoration: InputDecoration(
           labelText: label,
+          hintText: hintText,
           border: const OutlineInputBorder(),
           isDense: true,
           suffixIcon: suffix,
@@ -211,6 +213,24 @@ class _SuwayomiBackendSyncSettingsSectionState
   Widget _connectionCard() {
     final status = service.status;
     final running = service.processManager.isRunning;
+    final isLoopback = service.isLoopbackServer;
+    final effectiveJar = service.effectiveJarPath;
+    final jarCheck = isLoopback && !running
+        ? SuwayomiProcessManager.validateJarFile(
+            _jar.text.trim().isNotEmpty ? _jar.text.trim() : effectiveJar,
+          )
+        : null;
+    final notice = service.managedNotice;
+    final noticeIsError = notice != null &&
+        (notice.contains('过低') ||
+            notice.contains('未检测到') ||
+            notice.contains('找不到') ||
+            notice.contains('未找到') ||
+            notice.contains('无法读取') ||
+            notice.contains('失败') ||
+            notice.contains('超时') ||
+            notice.contains('Exception'));
+    final cs = Theme.of(context).colorScheme;
     return _SettingsCard(
       title: 'Suwayomi-Server 连接与本地托管',
       icon: Icons.dns_outlined,
@@ -285,37 +305,90 @@ class _SuwayomiBackendSyncSettingsSectionState
           style: Theme.of(context).textTheme.bodySmall,
         ),
         const Divider(height: 24),
-        _field(_jar, '本地 Suwayomi-Server JAR 路径',
-            suffix: IconButton(
-              tooltip: '选择 JAR 文件',
-              onPressed: busy ? null : _pickJar,
-              icon: const Icon(Icons.folder_open),
-            )),
-        const SizedBox(height: 10),
-        Wrap(
-          spacing: 12,
-          runSpacing: 8,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            if (running)
-              OutlinedButton(
-                onPressed: busy
-                    ? null
-                    : () => run('停止本地后端失败', service.stopManagedServer),
-                child: const Text('停止本地后端'),
-              )
-            else
-              FilledButton.tonal(
-                onPressed: busy
-                    ? null
-                    : () => run('启动本地后端失败',
-                        () => service.startManagedServer(_jar.text)),
-                child: const Text('启动本地后端'),
-              ),
-            Text(service.managedNotice ?? (running ? '本地后端运行中' : '本地后端未运行'),
-                style: Theme.of(context).textTheme.bodySmall),
+        if (!isLoopback)
+          Text(
+            '当前为远程服务器地址，无需本地 Suwayomi-Server JAR 或 Java 运行环境。',
+            style: Theme.of(context)
+                .textTheme
+                .bodySmall
+                ?.copyWith(color: cs.onSurfaceVariant),
+          )
+        else ...[
+          _field(
+            _jar,
+            '本地 Suwayomi-Server JAR 路径',
+            hintText: effectiveJar.isNotEmpty
+                ? '自动：$effectiveJar'
+                : '留空自动查找应用目录或开发目录 JAR',
+            suffix: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (_jar.text.isNotEmpty)
+                  IconButton(
+                    tooltip: '恢复自动查找',
+                    onPressed: busy ? null : () => setState(() => _jar.clear()),
+                    icon: const Icon(Icons.close, size: 18),
+                  ),
+                IconButton(
+                  tooltip: '选择 JAR 文件',
+                  onPressed: busy ? null : _pickJar,
+                  icon: const Icon(Icons.folder_open),
+                ),
+              ],
+            ),
+          ),
+          if (jarCheck != null && !jarCheck.ok) ...[
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Icon(Icons.warning_amber_rounded, size: 16, color: cs.error),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '${jarCheck.error}（本地托管需要 JDK ${SuwayomiProcessManager.minimumJavaMajorVersion}+）',
+                    style: Theme.of(context)
+                        .textTheme
+                        .bodySmall
+                        ?.copyWith(color: cs.error),
+                  ),
+                ),
+                TextButton(
+                  onPressed: busy ? null : _pickJar,
+                  child: const Text('选择 JAR'),
+                ),
+              ],
+            ),
           ],
-        ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 12,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (running)
+                OutlinedButton(
+                  onPressed: busy
+                      ? null
+                      : () => run('停止本地后端失败', service.stopManagedServer),
+                  child: const Text('停止本地后端'),
+                )
+              else
+                FilledButton.tonal(
+                  onPressed: busy
+                      ? null
+                      : () => run('启动本地后端失败',
+                          () => service.startManagedServer(_jar.text)),
+                  child: const Text('启动本地后端'),
+                ),
+              Text(
+                notice ?? (running ? '本地后端运行中' : '本地后端未运行'),
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: noticeIsError ? cs.error : null,
+                    ),
+              ),
+            ],
+          ),
+        ],
       ],
     );
   }

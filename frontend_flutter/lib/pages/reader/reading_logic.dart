@@ -62,6 +62,108 @@ class ComicReadingPageLogic extends StateController {
     return method;
   }
 
+  int _loadRequestSeq = 0;
+  int? _activeLoadRequestId;
+  int? _loadingEpisode;
+  int? _resumeAnchor;
+
+  void _invalidatePendingLoad() {
+    data.invalidateEpisodeLoad();
+    _loadRequestSeq++;
+    _activeLoadRequestId = null;
+    _loadingEpisode = null;
+    errorMessage = null;
+  }
+
+  /// 开始一个章节加载请求；若同一章节已有进行中的请求则返回 null（去重）。
+  int? beginEpisodeLoad(int ep) {
+    if (_disposed) return null;
+    if (_activeLoadRequestId != null && _loadingEpisode == ep) {
+      return null;
+    }
+    final requestId = ++_loadRequestSeq;
+    _activeLoadRequestId = requestId;
+    _loadingEpisode = ep;
+    _resumeAnchor = null;
+    urls = [];
+    errorMessage = null;
+    return requestId;
+  }
+
+  bool isCurrentEpisodeLoad(int requestId, int ep) {
+    return !_disposed &&
+        _activeLoadRequestId == requestId &&
+        _loadingEpisode == ep &&
+        order == ep;
+  }
+
+  bool isCurrentEpisodeFrame(int requestId, int ep) {
+    return !_disposed && _loadRequestSeq == requestId && order == ep;
+  }
+
+  /// 提交当前加载请求的结果；若请求已过期或已销毁则返回 false。
+  bool finishEpisodeLoad(
+    int requestId,
+    int ep,
+    Res<List<String>> res, {
+    int? resumePage,
+    void Function(void Function())? schedulePostFrame,
+  }) {
+    if (!isCurrentEpisodeLoad(requestId, ep)) {
+      return false;
+    }
+    _activeLoadRequestId = null;
+    _loadingEpisode = null;
+    final shouldJumpToLast = jumpToLastPageOnChapterLoad;
+    jumpToLastPageOnChapterLoad = false;
+    if (res.error) {
+      errorMessage = res.errorMessage;
+    } else {
+      errorMessage = null;
+      urls = res.data;
+      if (resumePage != null && !shouldJumpToLast) {
+        applyResumePage(resumePage);
+      }
+    }
+    isLoading = false;
+    update();
+    if (shouldJumpToLast && !res.error && urls.isNotEmpty) {
+      final schedule = schedulePostFrame ??
+          (cb) => WidgetsBinding.instance.addPostFrameCallback((_) => cb());
+      schedule(() {
+        if (!isCurrentEpisodeFrame(requestId, ep) || urls.isEmpty) {
+          return;
+        }
+        jumpToPage(urls.length);
+      });
+    }
+    return true;
+  }
+
+  void applyResumePage(int page) {
+    if (urls.isEmpty) return;
+    _index = page.clamp(1, urls.length);
+    _resumeAnchor = _index;
+    haveUsedInitialPage = true;
+    if (readingMethod != ReadingMethod.topToBottomContinuously) {
+      replacePageController(effectiveIsTwoPage ? twoPageIndexFor(index) : index);
+    }
+  }
+
+  void reportReadingProgress({required bool immediate}) {
+    if (index < 1 || index > urls.length) return;
+    // A cover or the second image of a spread has no following page on screen.
+    final nextPageVisible = effectiveIsTwoPage &&
+        index < urls.length &&
+        twoPageIndexFor(index) == twoPageIndexFor(index + 1);
+    final anchor = _resumeAnchor;
+    final progressPage = anchor != null && nextPageVisible && index + 1 == anchor
+        ? anchor : index;
+    if (progressPage != anchor) _resumeAnchor = null;
+    data.onReadingProgress(order, progressPage, urls.length,
+        immediate: immediate, isTwoPage: nextPageVisible);
+  }
+
   int twoPageIndexFor(int imageIndex) {
     return singlePageForFirstScreen
         ? imageIndex ~/ 2 + 1
@@ -481,6 +583,8 @@ class ComicReadingPageLogic extends StateController {
   }
 
   void reload() {
+    _invalidatePendingLoad();
+    jumpToLastPageOnChapterLoad = false;
     stopAggressivePreload();
     scrollController.resetSmoothScroll();
     autoWebtoonNotifiedForChapter = false;
@@ -493,6 +597,8 @@ class ComicReadingPageLogic extends StateController {
   }
 
   void change() {
+    _invalidatePendingLoad();
+    jumpToLastPageOnChapterLoad = false;
     isLoading = !isLoading;
     update();
   }
@@ -629,6 +735,8 @@ class ComicReadingPageLogic extends StateController {
       }
       return;
     }
+    _invalidatePendingLoad();
+    jumpToLastPageOnChapterLoad = false;
     stopAggressivePreload();
     autoWebtoonNotifiedForChapter = false;
     order = nextOrder;
@@ -644,6 +752,8 @@ class ComicReadingPageLogic extends StateController {
   }
 
   void jumpToChapter(int index) {
+    _invalidatePendingLoad();
+    jumpToLastPageOnChapterLoad = false;
     scrollController.resetSmoothScroll();
     stopAggressivePreload();
     autoWebtoonNotifiedForChapter = false;
@@ -678,6 +788,7 @@ class ComicReadingPageLogic extends StateController {
       return;
     }
 
+    _invalidatePendingLoad();
     stopAggressivePreload();
     autoWebtoonNotifiedForChapter = false;
     order = prevOrder;
@@ -870,6 +981,8 @@ class ComicReadingPageLogic extends StateController {
   void disposeResources() {
     if (_disposed) return;
     _disposed = true;
+    _invalidatePendingLoad();
+    jumpToLastPageOnChapterLoad = false;
     isReaderActive = false;
     _gamepadBtnSub?.cancel();
     _gamepadBtnSub = null;
@@ -886,6 +999,8 @@ class ComicReadingPageLogic extends StateController {
   }
 
   void refresh_() {
+    _invalidatePendingLoad();
+    jumpToLastPageOnChapterLoad = false;
     stopAggressivePreload();
     autoWebtoonNotifiedForChapter = false;
     pageController.dispose();

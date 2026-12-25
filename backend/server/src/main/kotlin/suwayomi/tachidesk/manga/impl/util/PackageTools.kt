@@ -26,6 +26,7 @@ import suwayomi.tachidesk.server.ApplicationDirs
 import uy.kohesive.injekt.injectLazy
 import xyz.nulldev.androidcompat.pm.InstalledPackage.Companion.toList
 import xyz.nulldev.androidcompat.pm.toPackageInfo
+import java.lang.reflect.InvocationTargetException
 import java.net.URL
 import java.net.URLClassLoader
 import java.nio.file.Path
@@ -173,25 +174,31 @@ object PackageTools {
         jars: List<Path>,
         block: suspend (loadSources: (jar: Path, className: String) -> Any) -> T,
     ): T {
-        val mutexes = jars.map { lockByJar.get(it.absolutePathString()) { Mutex() } }
-
-        mutexes.forEach { it.lock() }
+        val canonicalKeys = jars.map { it.absolutePathString() }.distinct().sorted()
+        val mutexes = canonicalKeys.map { lockByJar.get(it) { Mutex() } }
+        val acquired = ArrayList<Mutex>(mutexes.size)
 
         try {
+            for (mutex in mutexes) {
+                mutex.lock()
+                acquired.add(mutex)
+            }
             return block { jar, className ->
-                check(jar in jars) { "Lock for $jar is not held" }
+                check(jar.absolutePathString() in canonicalKeys) { "Lock for $jar is not held" }
 
                 loadExtensionSourcesWithLockHeld(jar, className)
             }
         } finally {
-            mutexes.forEach { it.unlock() }
+            for (i in acquired.lastIndex downTo 0) {
+                acquired[i].unlock()
+            }
         }
     }
 
-    private fun loadExtensionSourcesWithLockHeld(
+    internal fun loadExtensionSourcesWithLoaderHeld(
         jar: Path,
         className: String,
-    ): Any {
+    ): Pair<Any, URLClassLoader> {
         val jarPath = jar.absolutePathString()
 
         try {
@@ -200,12 +207,34 @@ object PackageTools {
             jarLoaderMap[jarPath] = classLoader
             val classToLoad = Class.forName(className, false, classLoader)
 
-            return classToLoad.getDeclaredConstructor().newInstance()
+            return classToLoad.getDeclaredConstructor().newInstance() to classLoader
+        } catch (e: InvocationTargetException) {
+            val cause = e.targetException ?: e
+            if (cause is LinkageError) {
+                logger.error(cause) {
+                    "Failed to link extension class '$className' from jar '${jar.fileName}' ($jarPath): ${cause::class.java.simpleName}: ${cause.message}"
+                }
+            } else {
+                logger.error(cause) {
+                    "Failed to load jar with path: $jarPath (class '$className'): ${cause::class.java.simpleName}: ${cause.message}"
+                }
+            }
+            throw cause
+        } catch (e: LinkageError) {
+            logger.error(e) {
+                "Failed to link extension class '$className' from jar '${jar.fileName}' ($jarPath): ${e::class.java.simpleName}: ${e.message}"
+            }
+            throw e
         } catch (e: Exception) {
-            logger.error(e) { "Failed to load jar with path: $jarPath" }
+            logger.error(e) { "Failed to load jar with path: $jarPath (class '$className')" }
             throw e
         }
     }
+
+    private fun loadExtensionSourcesWithLockHeld(
+        jar: Path,
+        className: String,
+    ): Any = loadExtensionSourcesWithLoaderHeld(jar, className).first
 
     /**
      * loads the extension main class called [className] from the jar located at [jarPath]

@@ -7,7 +7,6 @@ import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.jetbrains.exposed.v1.jdbc.update
 import suwayomi.tachidesk.manga.impl.download.fileProvider.ChaptersFilesProvider
 import suwayomi.tachidesk.manga.impl.download.fileProvider.FileType.RegularFile
-import suwayomi.tachidesk.manga.impl.util.getChapterCachePath
 import suwayomi.tachidesk.manga.impl.util.getChapterDownloadPath
 import suwayomi.tachidesk.manga.impl.util.storage.FileDeletionHelper
 import suwayomi.tachidesk.manga.model.table.ChapterTable
@@ -48,12 +47,12 @@ class FolderProvider(
         // nothing to do
     }
 
-    override suspend fun handleSuccessfulDownload() {
+    override suspend fun handleSuccessfulDownload(files: List<File>) {
         val chapterDir = getChapterDownloadPath(mangaId, chapterId)
         val folder = File(chapterDir)
 
-        val cacheChapterDir = getChapterCachePath(mangaId, chapterId)
-        File(cacheChapterDir).copyRecursively(folder, true)
+        folder.mkdirs()
+        files.forEach { it.copyTo(folder.resolve(it.name), overwrite = true) }
     }
 
     override suspend fun delete(): Boolean {

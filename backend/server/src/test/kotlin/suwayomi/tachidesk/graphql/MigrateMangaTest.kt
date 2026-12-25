@@ -1,7 +1,16 @@
 package suwayomi.tachidesk.graphql
 
+import eu.kanade.tachiyomi.source.Source
+import eu.kanade.tachiyomi.source.model.FilterList
+import eu.kanade.tachiyomi.source.model.MangasPage
+import eu.kanade.tachiyomi.source.model.SChapter
+import eu.kanade.tachiyomi.source.model.SManga
+import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import graphql.schema.GraphQLInputObjectType
 import graphql.schema.GraphQLTypeUtil
+import io.mockk.coEvery
+import io.mockk.every
+import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import org.jetbrains.exposed.v1.core.and
@@ -17,6 +26,7 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import suwayomi.tachidesk.global.model.table.UserAccountTable
 import suwayomi.tachidesk.graphql.server.GraphQLSchemaProvider
+import suwayomi.tachidesk.manga.impl.util.source.GetSource
 import suwayomi.tachidesk.manga.model.table.CategoryMangaTable
 import suwayomi.tachidesk.manga.model.table.CategoryTable
 import suwayomi.tachidesk.manga.model.table.ChapterTable
@@ -33,9 +43,11 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class MigrateMangaTest : GraphQLTest() {
+    private val coldSourceId = 319242L
     private var ownerId = 0
     private var source = 0
     private var target = 0
+    private var fixtureTarget = 0
     private val owner get() = UserType.User(ownerId, emptyList())
 
     @BeforeEach
@@ -43,16 +55,74 @@ class MigrateMangaTest : GraphQLTest() {
         ownerId = createTestUser("migrate-manga-owner")
         source = createLibraryManga("Migration source", ownerId)
         target = createLibraryManga("Migration target")
+        fixtureTarget = target
     }
 
     @AfterEach
     fun tearDown() {
+        GetSource.unregisterSource(coldSourceId)
         transaction {
-            val mangaIds = listOf(source, target)
+            val mangaIds = listOf(source, target, fixtureTarget)
             MangaTable.deleteWhere { id inList mangaIds }
             CategoryTable.deleteWhere { name eq "Other user's category" }
             UserAccountTable.deleteWhere { id eq ownerId }
         }
+    }
+
+    private fun coldTarget(fail: Boolean = false) {
+        val remote = mockk<Source>()
+        every { remote.getFilterList() } returns FilterList()
+        val result = SManga.create().apply {
+            title = "Unopened target"
+            url = "/unopened"
+        }
+        coEvery { remote.getSearchManga(1, "Unopened", any()) } returns MangasPage(listOf(result), false)
+        coEvery { remote.getMangaUpdate(any(), any(), any(), true) } coAnswers {
+            if (fail) error("Chapter fetch failed")
+            val chapter = SChapter.create().apply {
+                url = "/chapter-1"
+                name = "Chapter 1"
+                chapter_number = 1f
+            }
+            SMangaUpdate(firstArg<SManga>().apply { status = SManga.ONGOING }, listOf(chapter))
+        }
+        GetSource.registerSource(coldSourceId to remote)
+        val search = graphql(
+            """mutation { fetchSourceManga(input: {source: "$coldSourceId", type: SEARCH, page: 1, query: "Unopened"}) {
+                mangas { id }
+            } }""",
+            user = owner,
+        )
+        search.assertNoErrors()
+        target = search.dataPath("fetchSourceManga", "mangas", "0", "id") as Int
+        assertTrue(transaction { ChapterTable.selectAll().where { ChapterTable.manga eq target }.empty() })
+        chapterState(chapter(source, 1f, 1), ownerId, read = true, bookmarked = true, page = 6, time = 12L)
+    }
+
+    @Test
+    fun migratesUnopenedSearchResult() {
+        coldTarget()
+        assertEquals(payload(0, 1, 0), migrate())
+        val id = transaction { ChapterTable.selectAll().where { ChapterTable.manga eq target }.single()[ChapterTable.id].value }
+        assertEquals(Progress(true, true, 6, 12L), progress(id, ownerId))
+        assertEquals(false to 0L, library(source, ownerId))
+    }
+
+    @Test
+    fun failedFetchKeepsSource() {
+        coldTarget(fail = true)
+        migrateResponse().assertHasError()
+        assertEquals(true to 0L, library(source, ownerId))
+        assertEquals(null, library(target, ownerId))
+    }
+
+    @Test
+    fun zeroMatchesDoesNotMoveSource() {
+        chapterState(chapter(source, 1f, 1), ownerId, read = false, bookmarked = true, page = 0, time = 0L)
+        chapter(target, 2f, 2)
+        migrateResponse().assertHasError()
+        assertEquals(true to 0L, library(source, ownerId))
+        assertEquals(null, library(target, ownerId))
     }
 
     @Test
@@ -97,7 +167,8 @@ class MigrateMangaTest : GraphQLTest() {
         assertTrue(addedAt > 0L)
         assertEquals(payload(categories = 0, chapters = 2, tracks = 0), migrate())
         assertEquals(true to addedAt, library(target, ownerId))
-        assertEquals(false to 0L, library(source, ownerId))
+        // The source's third chapter has no counterpart. Retain the original.
+        assertEquals(true to 0L, library(source, ownerId))
         assertEquals(true to 0L, library(source, 1))
         assertEquals(true to 0L, library(target, 1))
         assertEquals(setOf(category, sharedCategory), categories(target, ownerId))
@@ -114,6 +185,31 @@ class MigrateMangaTest : GraphQLTest() {
         assertEquals(mapOf(1 to 201L, 2 to 102L), tracks(target, ownerId))
         assertEquals(mapOf(1 to 101L, 2 to 102L), tracks(source, ownerId))
         assertEquals(mapOf(2 to 202L), tracks(target, 1))
+    }
+
+    @Test
+    fun reportsPartialProgressAndKeepsSource() {
+        chapterState(chapter(source, 1f, 1), ownerId, read = false, bookmarked = false, page = 4, time = 12L)
+        chapterState(chapter(source, 2f, 2), ownerId, read = false, bookmarked = true, page = 0, time = 0L)
+        val first = chapter(target, 1f, 1)
+        val response = graphql(
+            """mutation { migrateManga(input: {sourceMangaId: $source, targetMangaId: $target}) {
+                unmatchedChapterNames copiedChaptersCount
+            } }""",
+            user = owner,
+        )
+        response.assertNoErrors()
+        assertEquals(listOf("Chapter 2"), response.dataPath("migrateManga", "unmatchedChapterNames"))
+        assertEquals(1, response.dataPath("migrateManga", "copiedChaptersCount"))
+        assertEquals(Progress(false, false, 4, 12L), progress(first, ownerId))
+        assertEquals(true to 0L, library(source, ownerId))
+    }
+
+    @Test
+    fun doesNotFetchForUnselectedState() {
+        coldTarget(fail = true)
+        assertEquals(payload(0, 0, 0), migrate(mapOf("copyBookmarks" to false, "copyReadProgress" to false)))
+        assertEquals(false to 0L, library(source, ownerId))
     }
 
     @Test

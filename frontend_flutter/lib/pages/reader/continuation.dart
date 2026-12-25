@@ -172,6 +172,7 @@ Future<void> syncReaderContinuationState(
   ReadingData readingData,
   ComicReadingPageLogic logic,
 ) async {
+  if (!readingData.recordHistory) return;
   if (!PlatformUtils.isOhos || !kEnableOhosContinuation) {
     return;
   }

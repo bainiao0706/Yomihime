@@ -1,4 +1,4 @@
-#pragma comment(lib, "winhttp.lib")
+#include "system_proxy.h"
 #include "flutter_window.h"
 #include <dwmapi.h>
 #include <flutter/method_channel.h>
@@ -8,37 +8,11 @@
 #include <optional>
 #include "flutter/generated_plugin_registrant.h"
 #include <flutter/standard_method_codec.h>
-#include <winhttp.h>
 #include <Windows.h>
 #include <winbase.h>
 #define _CRT_SECURE_NO_WARNINGS
 
 std::unique_ptr<flutter::EventSink<flutter::EncodableValue>>&& mouseEvents = nullptr;
-
-char* wideCharToMultiByte(wchar_t* pWCStrKey)
-{
-    size_t pSize = WideCharToMultiByte(CP_OEMCP, 0, pWCStrKey, wcslen(pWCStrKey), NULL, 0, NULL, NULL);
-    char* pCStrKey = new char[pSize + 1];
-    WideCharToMultiByte(CP_OEMCP, 0, pWCStrKey, wcslen(pWCStrKey), pCStrKey, pSize, NULL, NULL);
-    pCStrKey[pSize] = '\0';
-    GlobalFree(pWCStrKey);
-    return pCStrKey;
-}
-
-char* getProxy() {
-    _WINHTTP_CURRENT_USER_IE_PROXY_CONFIG net;
-    WinHttpGetIEProxyConfigForCurrentUser(&net);
-    if (net.lpszProxy == nullptr) {
-        GlobalFree(net.lpszAutoConfigUrl);
-        GlobalFree(net.lpszProxyBypass);
-        return nullptr;
-    }
-    else {
-        GlobalFree(net.lpszAutoConfigUrl);
-        GlobalFree(net.lpszProxyBypass);
-        return wideCharToMultiByte(net.lpszProxy);
-    }
-}
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -70,14 +44,7 @@ bool FlutterWindow::OnCreate() {
     );
     channel.SetMethodCallHandler(
       [](const flutter::MethodCall<>& call,const std::unique_ptr<flutter::MethodResult<>>& result) {
-          const auto res = getProxy();
-          if (res != nullptr){
-              std::string s = res;
-              result->Success(s);
-          }
-          else
-              result->Success(flutter::EncodableValue("No Proxy"));
-          delete(res);
+          result->Success(flutter::EncodableValue(system_proxy::Read()));
     });
 
     //监听鼠标侧键的EventChannel

@@ -384,7 +384,7 @@ class JsEngine with _JSEngineApi {
     try {
       var headers = Map<String, dynamic>.from(req["headers"] ?? {});
       if (!headers.keys.any((k) => k.toLowerCase() == "user-agent")) {
-        headers["User-Agent"] = webUA;
+        headers["User-Agent"] = effectiveWebUA;
       }
       // Always use bytes responseType to avoid Content-Type parsing issues
       response = await _dio!.request(req["url"],
