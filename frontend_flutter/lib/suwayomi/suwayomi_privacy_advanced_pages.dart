@@ -1,12 +1,26 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:pica_comic/base.dart';
 import 'package:pica_comic/foundation/app.dart';
+import 'package:pica_comic/foundation/windows_webview.dart';
+import 'package:pica_comic/network/http_client.dart';
 import 'package:pica_comic/utils/show_blurred_dialog.dart';
 
+import 'suwayomi_models.dart';
 import 'suwayomi_service.dart';
+
+const _kCfIntervalOptions = <(int, String)>[
+  (0, '不限速 (0 ms)'),
+  (300, '300 ms'),
+  (500, '500 ms'),
+  (800, '800 ms (推荐)'),
+  (1200, '1200 ms'),
+  (2000, '2000 ms'),
+  (3000, '3000 ms'),
+];
 
 const _kDohOptions = <(String, String)>[
   ('none', '关闭'),
@@ -649,6 +663,145 @@ class _SuwayomiAdvancedSettingsPageState
     return '$syncStatus\n$ua';
   }
 
+  String _cloudflarePolicyStatus() {
+    if (!_service.cloudflareConservativeMode) {
+      return '当前关闭；开启后将补全一致的浏览器请求头并按站点执行温和间隔（不绕过任何验证）';
+    }
+    final modeText =
+        '已开启（间隔 ${_service.cloudflareMinIntervalMs} ms${_service.cloudflareThrottleImages ? '，含图片' : '，仅文档/API'}）';
+    if (!_service.status.connected) {
+      return '$modeText · 后端未连接，连接后自动同步';
+    }
+    if (_service.lastCloudflarePolicySyncError != null) {
+      return '$modeText · 后端同步失败：${_service.lastCloudflarePolicySyncError}';
+    }
+    return '$modeText · 已同步到后端';
+  }
+
+  Future<void> _openManualCloudflareVerify() async {
+    if (!Platform.isWindows || !(await isWindowsWebViewAvailable())) {
+      if (!mounted) return;
+      _notify('未检测到 Windows Edge WebView2 运行时，请在图源设置中手动配置 Cookie');
+      return;
+    }
+    final sources = _service.sources
+        .where((s) => (s.loginUrl ?? '').startsWith('http'))
+        .toList();
+    if (!mounted) return;
+    final picked =
+        await showBlurredDialog<({String? sourceId, String url, String title})>(
+      context: context,
+      builder: (_) => _ManualCloudflareVerifyDialog(sources: sources),
+    );
+    if (picked == null || !mounted) return;
+    final url = picked.url.trim();
+    final uri = Uri.tryParse(url);
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+      _notify('无效的站点地址：$url');
+      return;
+    }
+
+    setState(() => _busy = true);
+    Timer? pollTimer;
+    try {
+      final host = uri.host.toLowerCase();
+      final proxy = sanitizeWebViewProxy(await getProxy());
+      final userDataFolder = '${App.dataPath}\\webview';
+      ensureWebViewDataFolder(userDataFolder);
+      final customUa = _service.customUserAgent.trim();
+      var lastUrl = url;
+      final wv = await WindowsWebViewWindow.open(
+        url: url,
+        userDataFolder: userDataFolder,
+        title: '${picked.title} - 请手动完成认证后直接关闭此窗口以同步 Cookie',
+        proxy: proxy,
+        userAgent: customUa.isNotEmpty ? customUa : null,
+        onUrlChanged: (u) {
+          if (u.startsWith('http://') || u.startsWith('https://')) {
+            lastUrl = u;
+          }
+        },
+      );
+
+      var latestCookies = <Map<String, dynamic>>[];
+      var polling = false;
+      Future<void> pollCookies() async {
+        if (polling || wv.isClosed) return;
+        polling = true;
+        try {
+          final seen = <String>{};
+          final collected = <Map<String, dynamic>>[];
+          for (final targetUrl in <String>{url, lastUrl}) {
+            final targetHost = Uri.tryParse(targetUrl)?.host ?? host;
+            final list = await wv.getCookies(targetUrl);
+            for (final c in list) {
+              final domain = (c.domain ?? targetHost).replaceAll('\x00', '');
+              final name = c.name.replaceAll('\x00', '');
+              final value = (c.value?.toString() ?? '').replaceAll('\x00', '');
+              final path = (c.path ?? '/').replaceAll('\x00', '');
+              if (name.isEmpty) continue;
+              final cleanDomain =
+                  domain.toLowerCase().replaceFirst(RegExp(r'^\.'), '');
+              if (cleanDomain.isEmpty ||
+                  (host != cleanDomain && !host.endsWith('.$cleanDomain'))) {
+                continue;
+              }
+              final normalizedPath = path.isEmpty ? '/' : path;
+              final key = '$domain\x00$normalizedPath\x00$name';
+              if (!seen.add(key)) continue;
+              collected.add({
+                'name': name,
+                'value': value,
+                'domain': domain,
+                'path': normalizedPath,
+              });
+            }
+          }
+          if (collected.isNotEmpty) {
+            latestCookies = collected;
+          }
+        } catch (_) {
+        } finally {
+          polling = false;
+        }
+      }
+
+      pollTimer = Timer.periodic(
+        const Duration(milliseconds: 1200),
+        (_) => pollCookies(),
+      );
+      await wv.onClose;
+      pollTimer.cancel();
+
+      if (picked.sourceId != null &&
+          _service.status.connected &&
+          latestCookies.isNotEmpty) {
+        await _service.client.setSourceCookies(
+          sourceId: picked.sourceId!,
+          url: url,
+          cookies: latestCookies,
+          userAgent: customUa.isNotEmpty ? customUa : null,
+        );
+        if (mounted) {
+          _notify('已从内置 WebView 同步 ${latestCookies.length} 条 Cookie 到后端');
+        }
+      } else if (mounted) {
+        if (picked.sourceId == null) {
+          _notify('验证窗口已关闭（未绑定具体图源，仅保留本地 WebView Cookie）');
+        } else if (latestCookies.isEmpty) {
+          _notify('未采集到匹配站点的 Cookie，请确认页面完成加载后再关闭窗口');
+        } else {
+          _notify('后端未连接，Cookie 仅保留在本地 WebView 中');
+        }
+      }
+    } catch (e) {
+      if (mounted) _notify('打开手动验证窗口失败：$e');
+    } finally {
+      pollTimer?.cancel();
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   Future<void> _refreshLibraryCovers() async {
     await _run('刷新书架封面失败', () async {
       PaintingBinding.instance.imageCache.clear();
@@ -758,6 +911,70 @@ class _SuwayomiAdvancedSettingsPageState
             subtitle: const Text('开启后，插件硬编码的 User-Agent 请求头也会被全局设置替换'),
             value: _service.forceOverrideUserAgent,
             onChanged: _service.setForceOverrideUserAgent,
+          ),
+        ],
+      ),
+      const SizedBox(height: 12),
+      _SectionCard(
+        title: 'Cloudflare 保护与手动验证',
+        icon: Icons.verified_user_outlined,
+        children: [
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('降低 Cloudflare 触发（保守请求模式）'),
+            subtitle: Text(_cloudflarePolicyStatus()),
+            value: _service.cloudflareConservativeMode,
+            onChanged: (value) => _service.setCloudflarePolicy(
+              conservativeMode: value,
+            ),
+          ),
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.speed_outlined),
+            title: const Text('同站点请求间隔'),
+            subtitle: const Text('按域名温和限速，减少连续请求触发限流（默认 800 ms）'),
+            trailing: DropdownButton<int>(
+              value: _kCfIntervalOptions
+                      .any((e) => e.$1 == _service.cloudflareMinIntervalMs)
+                  ? _service.cloudflareMinIntervalMs
+                  : 800,
+              underline: const SizedBox.shrink(),
+              items: [
+                for (final (ms, label) in _kCfIntervalOptions)
+                  DropdownMenuItem<int>(
+                    value: ms,
+                    child: Text(label),
+                  ),
+              ],
+              onChanged: _service.cloudflareConservativeMode
+                  ? (value) {
+                      if (value != null) {
+                        _service.setCloudflarePolicy(minIntervalMs: value);
+                      }
+                    }
+                  : null,
+            ),
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('同时限制图片请求间隔'),
+            subtitle: const Text('默认关闭；开启后翻页与下载速度会更慢，但对限流站点更保守'),
+            value: _service.cloudflareThrottleImages,
+            onChanged: _service.cloudflareConservativeMode
+                ? (value) => _service.setCloudflarePolicy(
+                      throttleImages: value,
+                    )
+                : null,
+          ),
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.open_in_browser_outlined),
+            title: const Text('打开内置 WebView 手动验证'),
+            subtitle: const Text(
+              '在可见窗口中自行点击完成 Cloudflare / 人机验证，关闭后自动同步 Cookie 到后端（不自动绕过）',
+            ),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: _busy ? null : _openManualCloudflareVerify,
           ),
         ],
       ),
@@ -1140,6 +1357,123 @@ class _UserAgentDialogState extends State<_UserAgentDialog> {
         FilledButton(
           onPressed: () => Navigator.pop(context, _controller.text.trim()),
           child: const Text('保存'),
+        ),
+      ],
+    );
+  }
+}
+
+class _ManualCloudflareVerifyDialog extends StatefulWidget {
+  const _ManualCloudflareVerifyDialog({required this.sources});
+
+  final List<SuwayomiSource> sources;
+
+  @override
+  State<_ManualCloudflareVerifyDialog> createState() =>
+      _ManualCloudflareVerifyDialogState();
+}
+
+class _ManualCloudflareVerifyDialogState
+    extends State<_ManualCloudflareVerifyDialog> {
+  String? _selectedSourceId;
+  late final TextEditingController _urlCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    final initial = widget.sources.isNotEmpty ? widget.sources.first : null;
+    _selectedSourceId = initial?.id;
+    _urlCtrl = TextEditingController(text: initial?.loginUrl ?? 'https://');
+  }
+
+  @override
+  void dispose() {
+    _urlCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final selected =
+        widget.sources.where((s) => s.id == _selectedSourceId).firstOrNull;
+    return AlertDialog(
+      title: const Text('手动验证站点（内置 WebView）'),
+      content: SizedBox(
+        width: 440,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              '选择需要手动点击认证的图源，或直接输入站点地址。认证完成后直接关闭浏览器窗口即可同步 Cookie。',
+              style: TextStyle(fontSize: 12),
+            ),
+            const SizedBox(height: 12),
+            if (widget.sources.isNotEmpty) ...[
+              DropdownButtonFormField<String?>(
+                initialValue: _selectedSourceId,
+                decoration: const InputDecoration(
+                  labelText: '绑定图源（用于同步 Cookie）',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
+                items: [
+                  const DropdownMenuItem<String?>(
+                    value: null,
+                    child: Text('仅打开网址（不绑定图源）'),
+                  ),
+                  for (final s in widget.sources)
+                    DropdownMenuItem<String?>(
+                      value: s.id,
+                      child: Text(
+                        s.displayName.isNotEmpty ? s.displayName : s.name,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                ],
+                onChanged: (value) {
+                  setState(() {
+                    _selectedSourceId = value;
+                    final match = widget.sources
+                        .where((s) => s.id == value)
+                        .firstOrNull;
+                    if (match?.loginUrl != null) {
+                      _urlCtrl.text = match!.loginUrl!;
+                    }
+                  });
+                },
+              ),
+              const SizedBox(height: 12),
+            ],
+            TextField(
+              controller: _urlCtrl,
+              decoration: const InputDecoration(
+                labelText: '验证页面 URL',
+                hintText: 'https://www.example.com/',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton.icon(
+          icon: const Icon(Icons.open_in_new, size: 16),
+          label: const Text('打开验证窗口'),
+          onPressed: () => Navigator.of(context).pop((
+            sourceId: _selectedSourceId,
+            url: _urlCtrl.text.trim(),
+            title: selected == null
+                ? '手动验证'
+                : (selected.displayName.isNotEmpty
+                    ? selected.displayName
+                    : selected.name),
+          )),
         ),
       ],
     );

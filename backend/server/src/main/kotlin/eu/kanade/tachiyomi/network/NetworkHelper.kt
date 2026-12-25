@@ -9,6 +9,7 @@ package eu.kanade.tachiyomi.network
 
 import android.content.Context
 import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
+import eu.kanade.tachiyomi.network.interceptor.ConservativeRequestInterceptor
 import eu.kanade.tachiyomi.network.interceptor.ImageAcceptNegotiationInterceptor
 import eu.kanade.tachiyomi.network.interceptor.TransientTlsRetryInterceptor
 import eu.kanade.tachiyomi.network.interceptor.UncaughtExceptionInterceptor
@@ -70,14 +71,101 @@ class NetworkHelper(
     private val forceOverrideUserAgent = MutableStateFlow(false)
     val forceOverrideUserAgentFlow = forceOverrideUserAgent.asStateFlow()
 
+    private val cloudflareConservativeMode = MutableStateFlow(false)
+    val cloudflareConservativeModeFlow = cloudflareConservativeMode.asStateFlow()
+
+    private val cloudflareMinIntervalMs = MutableStateFlow(ConservativeRequestInterceptor.DEFAULT_MIN_INTERVAL_MS)
+    val cloudflareMinIntervalMsFlow = cloudflareMinIntervalMs.asStateFlow()
+
+    private val cloudflareThrottleImages = MutableStateFlow(false)
+    val cloudflareThrottleImagesFlow = cloudflareThrottleImages.asStateFlow()
+
     @Volatile
     private var userAgentStorageFile: Path? = null
+
+    @Volatile
+    private var cloudflarePolicyStorageFile: Path? = null
 
     fun defaultUserAgentProvider(): String = userAgent.value
 
     fun customUserAgentProvider(): String = customUserAgent.value
 
     fun isForceOverrideUserAgent(): Boolean = forceOverrideUserAgent.value
+
+    fun isCloudflareConservativeMode(): Boolean = cloudflareConservativeMode.value
+
+    fun getCloudflareMinIntervalMs(): Long = cloudflareMinIntervalMs.value
+
+    fun isCloudflareThrottleImages(): Boolean = cloudflareThrottleImages.value
+
+    fun setCloudflarePolicy(
+        conservativeMode: Boolean,
+        minIntervalMs: Long = cloudflareMinIntervalMs.value,
+        throttleImages: Boolean = cloudflareThrottleImages.value,
+    ) {
+        cloudflareConservativeMode.value = conservativeMode
+        cloudflareMinIntervalMs.value = minIntervalMs.coerceIn(0L, ConservativeRequestInterceptor.MAX_INTERVAL_MS)
+        cloudflareThrottleImages.value = throttleImages
+        saveCloudflarePolicySettings()
+    }
+
+    fun configureCloudflarePolicyStorage(path: Path?) {
+        cloudflarePolicyStorageFile = path
+    }
+
+    private fun resolveCloudflarePolicyStorageFile(): Path? {
+        cloudflarePolicyStorageFile?.let { return it }
+        val dataRoot = runCatching { Injekt.get<ApplicationDirs>().dataRoot }.getOrNull() ?: return null
+        if (dataRoot.isBlank()) return null
+        return Paths.get(dataRoot, CLOUDFLARE_POLICY_SETTINGS_FILE)
+    }
+
+    fun loadCloudflarePolicySettings() {
+        val file = resolveCloudflarePolicyStorageFile() ?: return
+        if (!Files.exists(file)) return
+        runCatching {
+            val props = Properties()
+            Files.newBufferedReader(file, StandardCharsets.UTF_8).use { props.load(it) }
+            val enabled = props.getProperty(PROP_CF_CONSERVATIVE_MODE)?.trim()?.toBooleanStrictOrNull() ?: false
+            val interval =
+                props
+                    .getProperty(PROP_CF_MIN_INTERVAL_MS)
+                    ?.trim()
+                    ?.toLongOrNull()
+                    ?.coerceIn(0L, ConservativeRequestInterceptor.MAX_INTERVAL_MS)
+                    ?: ConservativeRequestInterceptor.DEFAULT_MIN_INTERVAL_MS
+            val throttleImages = props.getProperty(PROP_CF_THROTTLE_IMAGES)?.trim()?.toBooleanStrictOrNull() ?: false
+            cloudflareConservativeMode.value = enabled
+            cloudflareMinIntervalMs.value = interval
+            cloudflareThrottleImages.value = throttleImages
+        }.onFailure { e ->
+            logger.warn(e) { "Failed to load persisted Cloudflare policy settings from $file" }
+        }
+    }
+
+    private fun saveCloudflarePolicySettings() {
+        val file = resolveCloudflarePolicyStorageFile() ?: return
+        runCatching {
+            file.parent?.let { Files.createDirectories(it) }
+            val props =
+                Properties().apply {
+                    setProperty(PROP_CF_CONSERVATIVE_MODE, cloudflareConservativeMode.value.toString())
+                    setProperty(PROP_CF_MIN_INTERVAL_MS, cloudflareMinIntervalMs.value.toString())
+                    setProperty(PROP_CF_THROTTLE_IMAGES, cloudflareThrottleImages.value.toString())
+                }
+            val tmpFile = file.resolveSibling("${file.fileName}.tmp")
+            Files.newBufferedWriter(tmpFile, StandardCharsets.UTF_8).use { writer ->
+                props.store(writer, "Suwayomi Cloudflare conservative request policy")
+            }
+            try {
+                Files.move(tmpFile, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: Exception) {
+                Files.move(tmpFile, file, StandardCopyOption.REPLACE_EXISTING)
+            }
+        }.onFailure { e ->
+            logger.warn(e) { "Failed to persist Cloudflare policy settings to $file" }
+        }
+    }
 
     fun setUserAgent(newUserAgent: String) {
         val trimmed = newUserAgent.trim()
@@ -190,6 +278,13 @@ class NetworkHelper(
                     ).addInterceptor(UncaughtExceptionInterceptor())
                     .addInterceptor(UserAgentInterceptor(::defaultUserAgentProvider, ::isForceOverrideUserAgent))
                     .addInterceptor(ImageAcceptNegotiationInterceptor())
+                    .addInterceptor(
+                        ConservativeRequestInterceptor(
+                            enabledProvider = ::isCloudflareConservativeMode,
+                            minIntervalMsProvider = ::getCloudflareMinIntervalMs,
+                            throttleImagesProvider = ::isCloudflareThrottleImages,
+                        ),
+                    )
 
             // if (preferences.verboseLogging().get()) {
             val httpLoggingInterceptor =
@@ -258,6 +353,10 @@ class NetworkHelper(
             "Mozilla/5.0 (Linux; Android 10; K) " +
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36"
         internal const val USER_AGENT_SETTINGS_FILE = "user-agent.properties"
+        internal const val CLOUDFLARE_POLICY_SETTINGS_FILE = "cloudflare-policy.properties"
+        private const val PROP_CF_CONSERVATIVE_MODE = "conservativeMode"
+        private const val PROP_CF_MIN_INTERVAL_MS = "minIntervalMs"
+        private const val PROP_CF_THROTTLE_IMAGES = "throttleImages"
         private const val PROP_CUSTOM_USER_AGENT = "customUserAgent"
         private const val PROP_FORCE_OVERRIDE = "forceOverride"
     }

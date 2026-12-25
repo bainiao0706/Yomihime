@@ -47,6 +47,7 @@ import suwayomi.tachidesk.graphql.types.AuthMode
 import suwayomi.tachidesk.graphql.types.DatabaseType
 import suwayomi.tachidesk.i18n.LocalizationHelper
 import suwayomi.tachidesk.manga.impl.backup.proto.ProtoBackupExport
+import suwayomi.tachidesk.manga.impl.download.DownloadPathSettings
 import suwayomi.tachidesk.manga.impl.download.DownloadManager
 import suwayomi.tachidesk.manga.impl.extension.Extension
 import suwayomi.tachidesk.manga.impl.extension.ExtensionStoreService
@@ -314,6 +315,8 @@ fun applicationSetup() {
     // Initialize NetworkHelper early
     val networkHelper = Injekt.get<NetworkHelper>()
     networkHelper.loadUserAgentSettings()
+    networkHelper.loadCloudflarePolicySettings()
+    DownloadPathSettings.loadSettings()
     networkHelper
         .userAgentFlow
         .onEach { System.setProperty("http.agent", it) }

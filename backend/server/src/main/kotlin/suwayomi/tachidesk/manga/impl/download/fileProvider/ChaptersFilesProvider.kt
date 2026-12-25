@@ -17,6 +17,7 @@ import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.jetbrains.exposed.v1.jdbc.update
 import suwayomi.tachidesk.manga.impl.Page
 import suwayomi.tachidesk.manga.impl.chapter.getChapterDownloadReady
+import suwayomi.tachidesk.manga.impl.download.DownloadPathSettings
 import suwayomi.tachidesk.manga.impl.download.PageDownloadLimiter
 import suwayomi.tachidesk.manga.impl.download.model.DownloadQueueItem
 import suwayomi.tachidesk.manga.impl.util.KoreaderHelper
@@ -191,18 +192,25 @@ abstract class ChaptersFilesProvider<Type : FileType>(
             }
         }
 
-        createComicInfoFile(
-            downloadCacheFolder.toPath(),
-            transaction {
-                MangaTable.selectAll().where { MangaTable.id eq mangaId }.first()
-            },
-            transaction {
-                ChapterTable.selectAll().where { ChapterTable.id eq chapterId }.first()
-            },
-        )
+        val includeComicInfo = DownloadPathSettings.isIncludeComicInfo()
+        val extraFiles =
+            if (includeComicInfo) {
+                createComicInfoFile(
+                    downloadCacheFolder.toPath(),
+                    transaction {
+                        MangaTable.selectAll().where { MangaTable.id eq mangaId }.first()
+                    },
+                    transaction {
+                        ChapterTable.selectAll().where { ChapterTable.id eq chapterId }.first()
+                    },
+                )
+                listOf(File(downloadCacheFolder, COMIC_INFO_FILE))
+            } else {
+                emptyList()
+            }
 
         val pages = withContext(Dispatchers.IO) { verifiedPages(downloadCacheFolder, pageCount) }
-        handleSuccessfulDownload(pages + File(downloadCacheFolder, COMIC_INFO_FILE))
+        handleSuccessfulDownload(pages + extraFiles)
 
         // Calculate and save Koreader hash for CBZ files
         val chapterFile = File(getChapterCbzPath(mangaId, chapterId))

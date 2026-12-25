@@ -143,6 +143,7 @@ enum _QueueAction {
   moveTop,
   moveUp,
   moveDown,
+  moveBottom,
   copyTitle,
   remove,
 }
@@ -649,6 +650,8 @@ Future<Directory?> _findDownloadFolder(
   final title = _safePathPart(manga.title);
   final bases = [p.join(root, 'mangas'), root];
   for (final base in bases) {
+    final noSourceFolder = Directory(p.join(base, title));
+    if (await noSourceFolder.exists()) return noSourceFolder;
     for (final source in sources) {
       final folder = Directory(p.join(base, source, title));
       if (await folder.exists()) return folder;
@@ -760,18 +763,39 @@ class SuwayomiDownloadQueuePage extends StatefulWidget {
 
 class _SuwayomiDownloadQueuePageState
     extends _ServicePageState<SuwayomiDownloadQueuePage> {
+  final _searchCtrl = TextEditingController();
+  String _stateFilter = 'ALL';
+
   @override
   void initState() {
     super.initState();
     if (service.status.connected) unawaited(service.refreshDownloads());
   }
 
-  List<SuwayomiDownloadItem> get _visibleQueue => service.downloadQueue
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  List<SuwayomiDownloadItem> get _allVisibleQueue => service.downloadQueue
       .where((item) => !service.isMangaHiddenLocked(item.mangaId))
       .toList();
 
+  List<SuwayomiDownloadItem> get _visibleQueue {
+    final q = _searchCtrl.text.trim().toLowerCase();
+    return _allVisibleQueue.where((item) {
+      final st = item.state.toUpperCase();
+      if (_stateFilter != 'ALL' && st != _stateFilter) return false;
+      if (q.isEmpty) return true;
+      return item.mangaTitle.toLowerCase().contains(q) ||
+          item.chapterName.toLowerCase().contains(q) ||
+          (item.errorMessage?.toLowerCase().contains(q) ?? false);
+    }).toList();
+  }
+
   Future<void> _move(int chapterId, int Function(int) target) async {
-    final queue = _visibleQueue;
+    final queue = _allVisibleQueue;
     final index = queue.indexWhere((item) => item.chapterId == chapterId);
     if (index < 0) return;
     final to = target(index);
@@ -812,6 +836,13 @@ class _SuwayomiDownloadQueuePageState
             icon: Icons.arrow_downward,
             enabled: enabled,
           ),
+        if (index < total - 1)
+          SuwayomiMenuItem(
+            value: _QueueAction.moveBottom,
+            label: '移到队尾',
+            icon: Icons.vertical_align_bottom,
+            enabled: enabled,
+          ),
         const SuwayomiMenuItem(
           value: _QueueAction.copyTitle,
           label: '复制标题',
@@ -835,6 +866,8 @@ class _SuwayomiDownloadQueuePageState
         await _move(item.chapterId, (i) => i - 1);
       case _QueueAction.moveDown:
         await _move(item.chapterId, (i) => i + 1);
+      case _QueueAction.moveBottom:
+        await _move(item.chapterId, (_) => _allVisibleQueue.length - 1);
       case _QueueAction.copyTitle:
         await copyMangaTitle(context, item.mangaTitle);
       case _QueueAction.remove:
@@ -847,11 +880,23 @@ class _SuwayomiDownloadQueuePageState
 
   @override
   Widget build(BuildContext context) {
+    final allQueue = _allVisibleQueue;
     final queue = _visibleQueue;
-    final errorIds = queue
+    final downloadingCount = allQueue
+        .where((item) => item.state.toUpperCase() == 'DOWNLOADING')
+        .length;
+    final queuedCount =
+        allQueue.where((item) => item.state.toUpperCase() == 'QUEUED').length;
+    final errorIds = allQueue
         .where((item) => item.state.toUpperCase() == 'ERROR')
         .map((item) => item.chapterId)
         .toList();
+    final avgProgress = allQueue.isEmpty
+        ? 0.0
+        : allQueue
+                .map((e) => e.progress.clamp(0.0, 1.0))
+                .reduce((a, b) => a + b) /
+            allQueue.length;
     final running = service.downloaderRunning;
     final enabled = service.status.connected && !busy;
     final colors = Theme.of(context).colorScheme;
@@ -908,7 +953,8 @@ class _SuwayomiDownloadQueuePageState
                                 ),
                                 const SizedBox(width: 8),
                                 Text(
-                                  '${running ? '运行中' : '已暂停'} · ${queue.length} 项',
+                                  '${running ? '运行中' : '已暂停'} · 共 ${allQueue.length} 项'
+                                  '（下载 $downloadingCount / 等待 $queuedCount / 失败 ${errorIds.length}）',
                                   style: Theme.of(context)
                                       .textTheme
                                       .titleSmall
@@ -939,7 +985,7 @@ class _SuwayomiDownloadQueuePageState
                                   ),
                                   label: Text(running ? '暂停' : '开始'),
                                 ),
-                                if (errorIds.isNotEmpty)
+                                if (errorIds.isNotEmpty) ...[
                                   OutlinedButton.icon(
                                     onPressed: enabled
                                         ? () => run(
@@ -954,6 +1000,22 @@ class _SuwayomiDownloadQueuePageState
                                     ),
                                     label: Text('重试失败 (${errorIds.length})'),
                                   ),
+                                  TextButton.icon(
+                                    onPressed: enabled
+                                        ? () => run('清除失败项失败', () async {
+                                              for (final id in errorIds) {
+                                                await service
+                                                    .dequeueDownload(id);
+                                              }
+                                            })
+                                        : null,
+                                    icon: const Icon(
+                                      Icons.delete_sweep_outlined,
+                                      size: 18,
+                                    ),
+                                    label: const Text('清除失败项'),
+                                  ),
+                                ],
                                 OutlinedButton.icon(
                                   onPressed: enabled && queue.isNotEmpty
                                       ? () => run('清空失败', () async {
@@ -981,6 +1043,69 @@ class _SuwayomiDownloadQueuePageState
                       ),
                     ),
                   ),
+                  if (allQueue.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(4),
+                            child: LinearProgressIndicator(
+                              value: avgProgress,
+                              minHeight: 5,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              for (final (key, label) in [
+                                ('ALL', '全部 (${allQueue.length})'),
+                                ('DOWNLOADING', '下载中 ($downloadingCount)'),
+                                ('QUEUED', '等待中 ($queuedCount)'),
+                                ('ERROR', '失败 (${errorIds.length})'),
+                              ])
+                                ChoiceChip(
+                                  visualDensity: VisualDensity.compact,
+                                  label: Text(label),
+                                  selected: _stateFilter == key,
+                                  onSelected: (_) =>
+                                      setState(() => _stateFilter = key),
+                                ),
+                              SizedBox(
+                                width: 220,
+                                child: TextField(
+                                  controller: _searchCtrl,
+                                  onChanged: (_) => setState(() {}),
+                                  decoration: InputDecoration(
+                                    hintText: '筛选漫画或章节…',
+                                    prefixIcon:
+                                        const Icon(Icons.search, size: 18),
+                                    suffixIcon: _searchCtrl.text.isEmpty
+                                        ? null
+                                        : IconButton(
+                                            icon: const Icon(Icons.clear,
+                                                size: 16),
+                                            onPressed: () {
+                                              _searchCtrl.clear();
+                                              setState(() {});
+                                            },
+                                          ),
+                                    isDense: true,
+                                    contentPadding: const EdgeInsets.symmetric(
+                                        horizontal: 10, vertical: 8),
+                                    border: const OutlineInputBorder(),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
                   Expanded(
                     child: queue.isEmpty
                         ? _emptyState(
@@ -1229,6 +1354,24 @@ class _SuwayomiDownloadQueuePageState
                                                 : null,
                                             icon: const Icon(
                                               Icons.arrow_downward,
+                                              size: 19,
+                                            ),
+                                          ),
+                                          IconButton(
+                                            tooltip: '移到队尾',
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            onPressed: enabled &&
+                                                    index < queue.length - 1
+                                                ? () => _move(
+                                                    item.chapterId,
+                                                    (_) =>
+                                                        _allVisibleQueue
+                                                            .length -
+                                                        1)
+                                                : null,
+                                            icon: const Icon(
+                                              Icons.vertical_align_bottom,
                                               size: 19,
                                             ),
                                           ),

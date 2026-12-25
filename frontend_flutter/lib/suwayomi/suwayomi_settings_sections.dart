@@ -755,6 +755,8 @@ class _SuwayomiDownloadUpdateSettingsSectionState
         ],
       ),
       const SizedBox(height: 12),
+      _DownloadPathRulesCard(service: service, notify: notify),
+      const SizedBox(height: 12),
       _SettingsCard(
         title: '下载自动化',
         icon: Icons.downloading_outlined,
@@ -836,6 +838,13 @@ class _SuwayomiDownloadUpdateSettingsSectionState
               subtitle: const Text('书架检查更新完成后发送系统通知'),
               value: service.enableUpdateNotifications,
               onChanged: (value) => service.setEnableUpdateNotifications(value),
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('下载完成系统通知'),
+              subtitle: const Text('章节下载批次完成后发送 Windows 原生通知'),
+              value: service.downloadNotifyOnComplete,
+              onChanged: (value) => service.setDownloadNotifyOnComplete(value),
             ),
             Align(
               alignment: Alignment.centerLeft,
@@ -930,6 +939,246 @@ class _SettingsActionCard extends StatelessWidget {
         trailing: trailing ?? const Icon(Icons.chevron_right),
         onTap: onTap,
       ),
+    );
+  }
+}
+
+class _DownloadPathRulesCard extends StatefulWidget {
+  const _DownloadPathRulesCard({required this.service, required this.notify});
+
+  final SuwayomiService service;
+  final void Function(String message) notify;
+
+  @override
+  State<_DownloadPathRulesCard> createState() => _DownloadPathRulesCardState();
+}
+
+class _DownloadPathRulesCardState extends State<_DownloadPathRulesCard> {
+  static const _presets = <(String, String)>[
+    ('默认（遵循开关）', ''),
+    ('来源 / 漫画 / 章节', '{source}/{manga}/{scanlatorPrefix}{chapter}'),
+    ('漫画 / 章节', '{manga}/{chapter}'),
+    ('来源 / 漫画 - 章节', '{source}/{manga} - {chapter}'),
+    ('平铺：漫画 - 章节', '{manga} - {chapter}'),
+    ('作者 / 漫画 / 章节', '{author}/{manga}/{chapter}'),
+  ];
+
+  static const _tokens = <String>[
+    '{source}',
+    '{sourceId}',
+    '{manga}',
+    '{mangaId}',
+    '{author}',
+    '{chapter}',
+    '{chapterId}',
+    '{chapterNumber}',
+    '{scanlator}',
+    '{scanlatorPrefix}',
+  ];
+
+  late final TextEditingController _templateCtrl;
+  bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _templateCtrl =
+        TextEditingController(text: widget.service.downloadPathTemplate);
+  }
+
+  @override
+  void dispose() {
+    _templateCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _saveTemplate(String value) async {
+    setState(() => _saving = true);
+    try {
+      await widget.service.setDownloadPathPolicy(pathTemplate: value);
+      if (!mounted) return;
+      final syncErr = widget.service.lastDownloadPathPolicySyncError;
+      if (!widget.service.status.connected) {
+        widget.notify('命名模板已本地保存，连接后端后自动同步');
+      } else if (syncErr != null) {
+        widget.notify('命名模板已保存（后端同步失败：$syncErr）');
+      } else {
+        widget.notify('已保存并同步下载路径规则');
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = widget.service;
+    final colors = Theme.of(context).colorScheme;
+    final preview = s.previewDownloadPath(pathTemplate: _templateCtrl.text);
+    final ext = s.backendDownloadAsCbz ? '.cbz' : '/';
+    final usingCustom = _templateCtrl.text.trim().isNotEmpty;
+    final syncText = !s.status.connected
+        ? '后端未连接，连接后自动同步'
+        : s.lastDownloadPathPolicySyncError != null
+            ? '后端同步失败：${s.lastDownloadPathPolicySyncError}'
+            : '已同步到后端（仅影响新下载）';
+
+    return _SettingsCard(
+      title: '下载路径与命名规则',
+      icon: Icons.drive_file_rename_outline,
+      children: [
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('按来源/网站创建子文件夹'),
+          subtitle: Text(
+            usingCustom
+                ? '已使用自定义路径模板，此开关暂被模板覆盖'
+                : '关闭后不再按图源名称创建一级目录',
+          ),
+          value: s.downloadCreateSourceFolder,
+          onChanged: usingCustom || _saving
+              ? null
+              : (v) => s.setDownloadPathPolicy(createSourceFolder: v),
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('按漫画名创建子文件夹'),
+          subtitle: Text(
+            usingCustom
+                ? '已使用自定义路径模板，此开关暂被模板覆盖'
+                : '关闭后将自动在章节名前拼接漫画名，防止重名覆盖',
+          ),
+          value: s.downloadCreateMangaFolder,
+          onChanged: usingCustom || _saving
+              ? null
+              : (v) => s.setDownloadPathPolicy(createMangaFolder: v),
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('自动生成 ComicInfo.xml 元数据'),
+          subtitle: const Text('关闭后下载文件夹或 CBZ 内仅保留漫画图片'),
+          value: s.downloadIncludeComicInfo,
+          onChanged: _saving
+              ? null
+              : (v) => s.setDownloadPathPolicy(includeComicInfo: v),
+        ),
+        const Divider(height: 20),
+        Text('常用路径模板', style: Theme.of(context).textTheme.bodyMedium),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            for (final (label, tpl) in _presets)
+              ChoiceChip(
+                label: Text(label),
+                selected: _templateCtrl.text.trim() == tpl,
+                onSelected: _saving
+                    ? null
+                    : (_) {
+                        setState(() => _templateCtrl.text = tpl);
+                        _saveTemplate(tpl);
+                      },
+              ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _templateCtrl,
+          onChanged: (_) => setState(() {}),
+          decoration: const InputDecoration(
+            labelText: '自定义路径 / 命名模板（留空遵循上方开关）',
+            hintText: '例如：{source}/{manga}/{scanlatorPrefix}{chapter}',
+            border: OutlineInputBorder(),
+            isDense: true,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: [
+            for (final token in _tokens)
+              ActionChip(
+                visualDensity: VisualDensity.compact,
+                label: Text(token, style: const TextStyle(fontSize: 11)),
+                onPressed: _saving
+                    ? null
+                    : () {
+                        final text = _templateCtrl.text;
+                        final sel = _templateCtrl.selection;
+                        final next = sel.isValid && sel.start >= 0
+                            ? text.replaceRange(sel.start, sel.end, token)
+                            : '$text$token';
+                        setState(() {
+                          _templateCtrl.text = next;
+                          _templateCtrl.selection = TextSelection.collapsed(
+                            offset: next.length,
+                          );
+                        });
+                      },
+              ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(
+            color: colors.surfaceContainerHighest.withValues(alpha: 0.55),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '预览路径：$preview$ext',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      fontFamily: 'monospace',
+                      fontWeight: FontWeight.w600,
+                    ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '$syncText；系统会自动清洗非法字符并禁止路径穿越（..）。',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: colors.onSurfaceVariant,
+                      fontSize: 11,
+                    ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            FilledButton.tonalIcon(
+              icon: const Icon(Icons.save_outlined, size: 18),
+              label: const Text('保存模板'),
+              onPressed:
+                  _saving ? null : () => _saveTemplate(_templateCtrl.text),
+            ),
+            OutlinedButton.icon(
+              icon: const Icon(Icons.restore_outlined, size: 18),
+              label: const Text('恢复默认'),
+              onPressed: _saving
+                  ? null
+                  : () async {
+                      setState(() => _templateCtrl.text = '');
+                      await s.setDownloadPathPolicy(
+                        createSourceFolder: true,
+                        createMangaFolder: true,
+                        pathTemplate: '',
+                        includeComicInfo: true,
+                      );
+                      if (mounted) widget.notify('已恢复默认下载路径与命名规则');
+                    },
+            ),
+          ],
+        ),
+      ],
     );
   }
 }
