@@ -6,7 +6,9 @@ import 'dart:ui';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:pica_comic/foundation/cache_manager.dart';
+import 'package:pica_comic/foundation/image_loader/avif_decoder.dart';
 import 'package:pica_comic/foundation/image_manager.dart';
+import 'package:pica_comic/foundation/log.dart';
 
 abstract class BaseImageProvider<T extends BaseImageProvider<T>>
     extends ImageProvider<T> {
@@ -86,10 +88,34 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
         throw Exception("Empty image data");
       }
 
+      if (isAvifBytes(data)) {
+        try {
+          return await decodeAvifToCodec(data);
+        } catch (avifError) {
+          final msg = 'AVIF 解码失败 (${data.length}B): $avifError';
+          LogManager.addLog(LogLevel.error, 'AVIF', msg);
+          try {
+            final buffer = await ImmutableBuffer.fromUint8List(data);
+            return await decode(buffer);
+          } catch (fallbackError) {
+            throw Exception('$msg (引擎回退错误: $fallbackError)');
+          }
+        }
+      }
+
       try {
         final buffer = await ImmutableBuffer.fromUint8List(data);
         return await decode(buffer);
       } catch (e) {
+        final headerHex = data
+            .take(12)
+            .map((b) => b.toRadixString(16).padLeft(2, '0'))
+            .join(' ');
+        LogManager.addLog(
+          LogLevel.error,
+          'ImageDecode',
+          '图片解码失败 (${data.length}B, header=[$headerHex]): $e',
+        );
         await CacheManager().delete(this.key);
         Object error = e;
         if (data.length < 2 * 1024) {

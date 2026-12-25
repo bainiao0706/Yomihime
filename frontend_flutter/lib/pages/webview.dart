@@ -11,7 +11,9 @@ import 'package:liquid_glass_widgets/widgets/overlays/glass_menu.dart';
 import 'package:liquid_glass_widgets/widgets/overlays/glass_menu_item.dart';
 import 'package:pica_comic/components/components.dart';
 import 'package:pica_comic/foundation/app.dart';
+import 'package:pica_comic/foundation/log.dart';
 import 'package:pica_comic/foundation/ui_mode.dart';
+import 'package:pica_comic/foundation/windows_webview.dart';
 import 'package:pica_comic/network/http_client.dart';
 import 'package:pica_comic/utils/app_url_launcher.dart';
 import 'package:pica_comic/utils/extensions.dart';
@@ -334,7 +336,10 @@ class _AppWebviewState extends State<AppWebview> {
     return InAppWebView(
       initialSettings: InAppWebViewSettings(
         isInspectable: true,
-        userAgent: widget.userAgent,
+        userAgent:
+            (widget.userAgent != null && widget.userAgent!.trim().isNotEmpty)
+                ? widget.userAgent!.trim()
+                : effectiveWebUA,
       ),
       initialUrlRequest: URLRequest(url: WebUri(widget.initialUrl)),
       onTitleChanged: (c, t) {
@@ -374,7 +379,9 @@ class _AppWebviewState extends State<AppWebview> {
 }
 
 class DesktopWebview {
-  static Future<bool> isAvailable() => WebviewWindow.isWebviewAvailable();
+  static Future<bool> isAvailable() => io.Platform.isWindows
+      ? isWindowsWebViewAvailable()
+      : WebviewWindow.isWebviewAvailable();
 
   final String initialUrl;
 
@@ -394,18 +401,37 @@ class DesktopWebview {
       this.onClose});
 
   Webview? _webview;
+  WindowsWebViewWindow? _windowsWebview;
 
   String? _ua;
 
   String? title;
 
   void onMessage(String message) {
-    var json = jsonDecode(message);
+    if (message.isEmpty) return;
+    dynamic json;
+    try {
+      json = jsonDecode(message);
+    } catch (_) {
+      return;
+    }
+    if (json is String && json.isNotEmpty) {
+      try {
+        json = jsonDecode(json);
+      } catch (_) {
+        return;
+      }
+    }
     if (json is Map) {
       if (json["id"] == "document_created") {
-        title = json["data"]["title"];
-        _ua = json["data"]["ua"];
-        onTitleChange?.call(title!, this);
+        final data = json["data"];
+        if (data is Map) {
+          title = data["title"]?.toString();
+          _ua = data["ua"]?.toString();
+          if (title != null) {
+            onTitleChange?.call(title!, this);
+          }
+        }
       }
     }
   }
@@ -433,43 +459,103 @@ class DesktopWebview {
         }
         collect();
       ''';
-      if (_webview != null) {
-        onMessage(await evaluateJavascript(js) ?? '');
+      if (_webview != null || _windowsWebview != null) {
+        try {
+          onMessage(await evaluateJavascript(js) ?? '');
+        } catch (_) {}
       }
     });
   }
 
   void open() async {
-    _webview = await WebviewWindow.create(
-        configuration: CreateConfiguration(
-      useWindowPositionAndSize: true,
-      userDataFolderWindows: "${App.dataPath}\\webview",
-      title: "webview",
-      proxy: await getProxy(),
-    ));
-    _webview!.addOnWebMessageReceivedCallback(onMessage);
-    _webview!.setOnNavigation((s) {
-      s = s.substring(1, s.length - 1);
-      return onNavigation?.call(s, this);
-    });
-    _webview!.launch(initialUrl, triggerOnUrlRequestEvent: false);
-    _runTimer();
-    _webview!.onClose.then((value) {
+    try {
+      final proxy = sanitizeWebViewProxy(await getProxy());
+      if (io.Platform.isWindows) {
+        final userDataFolder = "${App.dataPath}\\webview";
+        ensureWebViewDataFolder(userDataFolder);
+        _windowsWebview = await WindowsWebViewWindow.open(
+          url: initialUrl,
+          userDataFolder: userDataFolder,
+          title: "webview",
+          proxy: proxy,
+          userAgent: effectiveWebUA,
+          onUrlChanged: (s) => onNavigation?.call(s, this),
+          onTitleChanged: (t) {
+            title = t;
+            onTitleChange?.call(t, this);
+          },
+        );
+        _runTimer();
+        _windowsWebview!.onClose.then((_) {
+          _windowsWebview = null;
+          timer?.cancel();
+          timer = null;
+          onClose?.call();
+        });
+        Future.delayed(const Duration(milliseconds: 200), () {
+          if (_windowsWebview != null) {
+            onStarted?.call(this);
+          }
+        });
+        return;
+      }
+
+      _webview = await WebviewWindow.create(
+          configuration: CreateConfiguration(
+        useWindowPositionAndSize: true,
+        userDataFolderWindows: "${App.dataPath}\\webview",
+        title: "webview",
+        proxy: proxy,
+      ));
+      _webview!.addOnWebMessageReceivedCallback(onMessage);
+      _webview!.setOnNavigation((s) {
+        if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+          s = s.substring(1, s.length - 1);
+        }
+        return onNavigation?.call(s, this);
+      });
+      _webview!.launch(initialUrl, triggerOnUrlRequestEvent: false);
+      _runTimer();
+      _webview!.onClose.then((value) {
+        _webview = null;
+        timer?.cancel();
+        timer = null;
+        onClose?.call();
+      });
+      Future.delayed(const Duration(milliseconds: 200), () {
+        if (_webview != null) {
+          onStarted?.call(this);
+        }
+      });
+    } catch (e, s) {
+      LogManager.addLog(LogLevel.error, "DesktopWebview.open", "$e\n$s");
       _webview = null;
+      _windowsWebview = null;
       timer?.cancel();
       timer = null;
       onClose?.call();
-    });
-    Future.delayed(const Duration(milliseconds: 200), () {
-      onStarted?.call(this);
-    });
+    }
   }
 
   Future<String?> evaluateJavascript(String source) {
+    if (_windowsWebview != null) {
+      return _windowsWebview!.evaluateJavaScript(source);
+    }
     return _webview!.evaluateJavaScript(source);
   }
 
   Future<Map<String, String>> getCookies(String url) async {
+    if (_windowsWebview != null) {
+      final cookies = await _windowsWebview!.getCookies(url);
+      final host = Uri.tryParse(url)?.host ?? '';
+      final res = <String, String>{};
+      for (final c in cookies) {
+        if (_cookieMatch(url, c.domain ?? host)) {
+          res[_removeCode0(c.name)] = _removeCode0(c.value?.toString() ?? '');
+        }
+      }
+      return res;
+    }
     var allCookies = await _webview!.getAllCookies();
     var res = <String, String>{};
     for (var c in allCookies) {
@@ -503,6 +589,8 @@ class DesktopWebview {
   }
 
   void close() {
+    _windowsWebview?.closeWindow();
+    _windowsWebview = null;
     _webview?.close();
     _webview = null;
   }

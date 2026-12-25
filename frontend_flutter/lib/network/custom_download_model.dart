@@ -194,7 +194,7 @@ class CustomDownloadingItem extends DownloadingItem {
 
   @override
   Map<String, String> get headers => {
-        "User-Agent": webUA,
+        "User-Agent": effectiveWebUA,
       };
 
   @override

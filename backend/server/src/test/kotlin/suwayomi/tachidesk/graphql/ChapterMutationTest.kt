@@ -7,6 +7,8 @@ import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.jetbrains.exposed.v1.jdbc.update
 import org.junit.jupiter.api.AfterEach
+import suwayomi.tachidesk.graphql.mutations.ChapterMutation
+import suwayomi.tachidesk.manga.model.dataclass.ChapterDataClass
 import suwayomi.tachidesk.manga.model.table.CategoryMangaTable
 import suwayomi.tachidesk.manga.model.table.CategoryTable
 import suwayomi.tachidesk.manga.model.table.ChapterMetaTable
@@ -20,6 +22,8 @@ import suwayomi.tachidesk.test.createChapters
 import suwayomi.tachidesk.test.createLibraryManga
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
+import kotlin.test.assertTrue
 
 class ChapterMutationTest : GraphQLTest() {
     private fun firstChapterId(mangaId: Int): Int =
@@ -313,6 +317,48 @@ class ChapterMutationTest : GraphQLTest() {
 
         response.assertNoErrors()
         assertEquals(2, (response.dataPath("deleteChapterMetas", "metas") as List<*>).size)
+    }
+
+    @Test
+    fun `fetchChapterPages URLs include stable chapterId and content version marker`() {
+        val chapterA =
+            ChapterDataClass(
+                id = 101,
+                url = "/manga/10/chapter-a",
+                name = "Chapter A",
+                uploadDate = 1000L,
+                chapterNumber = 1f,
+                scanlator = null,
+                mangaId = 10,
+                index = 1,
+                fetchedAt = 1000L,
+                downloaded = false,
+                pageCount = 2,
+                lastModifiedAt = 1000L,
+            )
+        val chapterBReordered = chapterA.copy(id = 202, url = "/manga/10/chapter-b", name = "Chapter B", fetchedAt = 2000L)
+        val chapterAProgressOnly = chapterA.copy(lastPageRead = 1, read = true, lastModifiedAt = 9999L)
+        val chapterAContentUpdated = chapterA.copy(fetchedAt = 3000L, pageCount = 3)
+
+        fun buildUrls(ch: ChapterDataClass): List<String> {
+            val params = ChapterMutation.buildChapterPageParams(mapOf("format" to "webp"), ch)
+            val suffix = "?" + params.entries.joinToString("&") { "${it.key}=${it.value}" }
+            return ChapterMutation.buildChapterPageUrls(ch, suffix)
+        }
+
+        val urlsA = buildUrls(chapterA)
+        val urlsB = buildUrls(chapterBReordered)
+        val urlsAProgress = buildUrls(chapterAProgressOnly)
+        val urlsAUpdated = buildUrls(chapterAContentUpdated)
+
+        assertEquals(2, urlsA.size)
+        assertTrue(urlsA[0].startsWith("/api/v1/manga/10/chapter/1/page/0?"))
+        assertTrue(urlsA[0].contains("chapterId=101"))
+        assertTrue(urlsA[0].contains("format=webp"))
+        assertTrue(urlsA[0].contains("v="))
+        assertNotEquals(urlsA[0], urlsB[0])
+        assertEquals(urlsA[0], urlsAProgress[0])
+        assertNotEquals(urlsA[0], urlsAUpdated[0])
     }
 
     @AfterEach

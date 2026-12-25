@@ -4,6 +4,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 import 'package:pica_comic/utils/show_blurred_dialog.dart';
+import 'suwayomi_client.dart';
 import 'suwayomi_service.dart';
 import 'suwayomi_webdav_sync.dart';
 
@@ -59,6 +60,44 @@ Future<void> pickSuwayomiDownloadsDirectory(
   } catch (_) {
     notify('未能确认下载目录更新，请检查后端连接和目录权限');
   }
+}
+
+/// Clears backend and local chapter page caches and reports each outcome separately.
+@visibleForTesting
+Future<String> clearChapterPageCacheWithSummary({
+  required bool connected,
+  required SuwayomiClient client,
+  Future<LocalImageCacheClearResult> Function()? clearLocal,
+}) async {
+  String backendSummary;
+  if (!connected) {
+    backendSummary = '后端：未连接（已跳过）';
+  } else {
+    try {
+      final res = await client.execute(
+        'mutation { clearCachedImages(input: { cachedPages: true, cachedThumbnails: false }) { cachedPages } }',
+      );
+      final clearedPages =
+          (res['clearCachedImages'] as Map<String, dynamic>?)?['cachedPages'] ==
+              true;
+      backendSummary = clearedPages
+          ? '后端：已清除'
+          : '后端：清除失败（后端未返回 cachedPages=true）';
+    } catch (e) {
+      backendSummary = '后端：清除失败（$e）';
+    }
+  }
+  final localResult =
+      await (clearLocal ?? SuwayomiClient.clearDiskImageCacheDetailed)();
+  final localParts = <String>['已清除 ${localResult.removedCount} 个文件'];
+  if (localResult.failedCount > 0) {
+    localParts.add('失败 ${localResult.failedCount} 个');
+  }
+  if (localResult.skippedActiveTempCount > 0) {
+    localParts.add('跳过写入中临时文件 ${localResult.skippedActiveTempCount} 个');
+  }
+  final localSummary = '本地：${localParts.join('，')}（已清理内存缓存）';
+  return '章节缓存清理结果 — $backendSummary；$localSummary';
 }
 
 class SuwayomiDataStoragePage extends StatefulWidget {
@@ -230,6 +269,7 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
         p.join(_service.effectiveServerRootDir, 'cache'),
         p.join(_service.effectiveServerRootDir, 'thumbnails'),
         p.join(_appDataPath, 'cache'),
+        SuwayomiClient.imageCacheDirPath,
       ];
       final results = await Future.wait([
         _computeDirSize(downloadsPath),
@@ -358,13 +398,11 @@ class _SuwayomiDataStoragePageState extends State<SuwayomiDataStoragePage> {
       });
 
   Future<void> _clearChapterPageCache() => _runAction('清除章节缓存失败', () async {
-        if (!_service.status.connected) {
-          throw StateError('请先连接 Suwayomi 后端');
-        }
-        await _service.client.execute(
-          'mutation { clearCachedImages(input: { cachedPages: true, cachedThumbnails: false }) { cachedPages } }',
+        final summary = await clearChapterPageCacheWithSummary(
+          connected: _service.status.connected,
+          client: _service.client,
         );
-        _showNotice('已清除章节页面缓存');
+        _showNotice(summary);
         await _scanStorageSizes();
       });
 

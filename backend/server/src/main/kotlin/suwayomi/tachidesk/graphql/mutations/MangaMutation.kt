@@ -75,6 +75,7 @@ class MangaMutation {
         val copiedCategoriesCount: Int,
         val copiedChaptersCount: Int,
         val copiedTrackRecordsCount: Int,
+        val unmatchedChapterNames: List<String> = emptyList(),
     )
 
     @RequireAuth
@@ -82,17 +83,28 @@ class MangaMutation {
         @GraphQLIgnore
         userId: Int,
         input: MigrateMangaInput,
-    ): MigrateMangaPayload =
-        transaction {
-            val sourceId = input.sourceMangaId
-            val targetId = input.targetMangaId
-            require(sourceId != targetId) { "Source and target manga must be different" }
-            val mangaIds =
-                MangaTable.select(MangaTable.id).where { MangaTable.id inList listOf(sourceId, targetId) }
-                    .map { it[MangaTable.id].value }
-            require(sourceId in mangaIds) { "Source manga $sourceId does not exist" }
-            require(targetId in mangaIds) { "Target manga $targetId does not exist" }
+    ): CompletableFuture<MigrateMangaPayload> = future {
+        val sourceId = input.sourceMangaId
+        val targetId = input.targetMangaId
+        val copyState = input.copyReadProgress || input.copyBookmarks
+        require(sourceId != targetId) { "Source and target manga must be different" }
+        val coldTarget = transaction {
+            val mangas =
+                MangaTable.select(MangaTable.id, MangaTable.initialized)
+                    .where { MangaTable.id inList listOf(sourceId, targetId) }
+                    .associateBy { it[MangaTable.id].value }
+            require(sourceId in mangas) { "Source manga $sourceId does not exist" }
+            val target = requireNotNull(mangas[targetId]) { "Target manga $targetId does not exist" }
+            target.takeIf {
+                copyState && ChapterTable.select(ChapterTable.id).where { ChapterTable.manga eq targetId }.empty() &&
+                    migrationChapters(userId, input).isNotEmpty()
+            }
+        }
+        // A search result may have only metadata. Never hold the migration transaction across I/O.
+        if (coldTarget != null) Manga.updateMangaAndChapters(targetId, updateManga = !coldTarget[MangaTable.initialized])
 
+        transaction {
+            val chapters = if (copyState) copyChapterState(userId, input) else ChapterCopy(0, emptyList())
             MangaUserTable.upsert(
                 MangaUserTable.user,
                 MangaUserTable.manga,
@@ -112,10 +124,9 @@ class MangaMutation {
 
             val categories = if (input.copyCategories) copyCategories(userId, sourceId, targetId) else 0
             if (input.copyNote) copyMangaNotes(userId, sourceId, targetId)
-            val chapters = if (input.copyReadProgress || input.copyBookmarks) copyChapterState(userId, input) else 0
             val tracks = if (input.copyTrackRecords) copyTrackRecords(userId, sourceId, targetId) else 0
 
-            if (input.removeSourceFromLibrary) {
+            if (input.removeSourceFromLibrary && chapters.missing.isEmpty()) {
                 MangaUserTable.update({ (MangaUserTable.user eq userId) and (MangaUserTable.manga eq sourceId) }) {
                     it[inLibrary] = false
                 }
@@ -123,8 +134,9 @@ class MangaMutation {
 
             val target =
                 MangaTable.getWithUserData(userId).selectAll().where { MangaTable.id eq targetId }.first()
-            MigrateMangaPayload(input.clientMutationId, MangaType(target), categories, chapters, tracks)
+            MigrateMangaPayload(input.clientMutationId, MangaType(target), categories, chapters.count, tracks, chapters.missing)
         }
+    }
 
     private fun copyCategories(
         userId: Int,
@@ -179,18 +191,26 @@ class MangaMutation {
         }
     }
 
-    private fun copyChapterState(
+    private data class ChapterCopy(val count: Int, val missing: List<String>)
+
+    private fun migrationChapters(
         userId: Int,
         input: MigrateMangaInput,
-    ): Int {
-        val sourceByMatchKey =
-            ChapterTable
-                .getWithUserData(userId)
-                .selectAll()
-                .where { (ChapterTable.manga eq input.sourceMangaId) and (ChapterUserTable.user eq userId) }
-                .orderBy(ChapterTable.sourceOrder to SortOrder.ASC, ChapterTable.id to SortOrder.ASC)
-                .distinctBy(::chapterMatchKey)
-                .associateBy(::chapterMatchKey)
+    ): List<ResultRow> =
+        ChapterTable
+            .getWithUserData(userId)
+            .selectAll()
+            .where { (ChapterTable.manga eq input.sourceMangaId) and (ChapterUserTable.user eq userId) }
+            .orderBy(ChapterTable.sourceOrder to SortOrder.ASC, ChapterTable.id to SortOrder.ASC)
+            .filter {
+                val hasProgress = it[ChapterUserTable.isRead] || it[ChapterUserTable.lastPageRead] > 0 || it[ChapterUserTable.lastReadAt] > 0L
+                (input.copyBookmarks && it[ChapterUserTable.isBookmarked]) || (input.copyReadProgress && hasProgress)
+            }
+
+    private fun copyChapterState(userId: Int, input: MigrateMangaInput): ChapterCopy {
+        val pending = migrationChapters(userId, input)
+        if (pending.isEmpty()) return ChapterCopy(0, emptyList())
+        val sourceByMatchKey = pending.distinctBy(::chapterMatchKey).associateBy(::chapterMatchKey)
         val matches =
             ChapterTable
                 .select(ChapterTable.id, ChapterTable.chapter_number, ChapterTable.sourceOrder)
@@ -198,6 +218,9 @@ class MangaMutation {
                 .mapNotNull { target ->
                     sourceByMatchKey[chapterMatchKey(target)]?.let { target[ChapterTable.id] to it }
                 }
+        require(matches.isNotEmpty()) { "没有匹配到需要迁移的章节，已取消迁移并保留原书。" }
+        val copiedIds = matches.mapTo(mutableSetOf()) { it.second[ChapterTable.id] }
+        val missing = pending.filterNot { it[ChapterTable.id] in copiedIds }.map { it[ChapterTable.name] }
         ChapterUserTable.batchUpsert(
             matches,
             ChapterUserTable.chapter,
@@ -215,7 +238,7 @@ class MangaMutation {
                 this[ChapterUserTable.isBookmarked] = source[ChapterUserTable.isBookmarked]
             }
         }
-        return matches.size
+        return ChapterCopy(matches.size, missing)
     }
 
     private fun copyTrackRecords(

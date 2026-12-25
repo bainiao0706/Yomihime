@@ -104,6 +104,7 @@ extension ImageExt on ComicReadingPage {
     Widget buildType4(double viewportWidth, double viewportHeight) {
       final showChapterTransitionPage = _shouldShowChapterTransitionPage(logic);
       return ScrollablePositionedList.builder(
+        initialScrollIndex: logic._resumeAnchor == null ? 0 : logic.index - 1,
         itemScrollController: logic.itemScrollController,
         itemPositionsListener: logic.itemScrollListener,
         itemCount: logic.urls.length + (showChapterTransitionPage ? 1 : 0),

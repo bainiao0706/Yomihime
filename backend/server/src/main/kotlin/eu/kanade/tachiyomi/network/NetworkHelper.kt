@@ -9,6 +9,8 @@ package eu.kanade.tachiyomi.network
 
 import android.content.Context
 import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
+import eu.kanade.tachiyomi.network.interceptor.ImageAcceptNegotiationInterceptor
+import eu.kanade.tachiyomi.network.interceptor.TransientTlsRetryInterceptor
 import eu.kanade.tachiyomi.network.interceptor.UncaughtExceptionInterceptor
 import eu.kanade.tachiyomi.network.interceptor.UserAgentInterceptor
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -24,10 +26,18 @@ import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import suwayomi.tachidesk.manga.impl.util.source.GetSource
+import suwayomi.tachidesk.server.ApplicationDirs
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 import java.net.CookieHandler
 import java.net.CookieManager
 import java.net.CookiePolicy
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.Paths
+import java.nio.file.StandardCopyOption
+import java.util.Properties
 import java.util.concurrent.TimeUnit
 
 class NetworkHelper(
@@ -49,19 +59,108 @@ class NetworkHelper(
     }
     // Tachidesk <--
 
-    private val userAgent =
-        MutableStateFlow(
-            "Mozilla/5.0 (Linux; Android 10; K) " +
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36",
-        )
+    private val logger = KotlinLogging.logger {}
+
+    private val userAgent = MutableStateFlow(DEFAULT_USER_AGENT)
     val userAgentFlow = userAgent.asStateFlow()
 
+    private val customUserAgent = MutableStateFlow("")
+    val customUserAgentFlow = customUserAgent.asStateFlow()
+
+    private val forceOverrideUserAgent = MutableStateFlow(false)
+    val forceOverrideUserAgentFlow = forceOverrideUserAgent.asStateFlow()
+
+    @Volatile
+    private var userAgentStorageFile: Path? = null
+
     fun defaultUserAgentProvider(): String = userAgent.value
+
+    fun customUserAgentProvider(): String = customUserAgent.value
+
+    fun isForceOverrideUserAgent(): Boolean = forceOverrideUserAgent.value
 
     fun setUserAgent(newUserAgent: String) {
         val trimmed = newUserAgent.trim()
         if (trimmed.isNotEmpty()) {
             userAgent.value = trimmed
+        }
+    }
+
+    fun setDefaultUserAgent(
+        newUserAgent: String,
+        forceOverride: Boolean? = null,
+    ) {
+        val changed = applyDefaultUserAgent(newUserAgent, forceOverride)
+        saveUserAgentSettings()
+        if (changed) {
+            GetSource.unregisterAllSources()
+        }
+    }
+
+    private fun applyDefaultUserAgent(
+        newUserAgent: String,
+        forceOverride: Boolean?,
+    ): Boolean {
+        val trimmed = newUserAgent.trim()
+        val nextEffective = trimmed.ifEmpty { DEFAULT_USER_AGENT }
+        val nextForce = forceOverride ?: forceOverrideUserAgent.value
+        val changed =
+            userAgent.value != nextEffective ||
+                customUserAgent.value != trimmed ||
+                forceOverrideUserAgent.value != nextForce
+        customUserAgent.value = trimmed
+        userAgent.value = nextEffective
+        forceOverrideUserAgent.value = nextForce
+        return changed
+    }
+
+    fun configureUserAgentStorage(path: Path?) {
+        userAgentStorageFile = path
+    }
+
+    private fun resolveUserAgentStorageFile(): Path? {
+        userAgentStorageFile?.let { return it }
+        val dataRoot = runCatching { Injekt.get<ApplicationDirs>().dataRoot }.getOrNull() ?: return null
+        if (dataRoot.isBlank()) return null
+        return Paths.get(dataRoot, USER_AGENT_SETTINGS_FILE)
+    }
+
+    fun loadUserAgentSettings() {
+        val file = resolveUserAgentStorageFile() ?: return
+        if (!Files.exists(file)) return
+        runCatching {
+            val props = Properties()
+            Files.newBufferedReader(file, StandardCharsets.UTF_8).use { props.load(it) }
+            val storedCustom = props.getProperty(PROP_CUSTOM_USER_AGENT)?.trim().orEmpty()
+            val storedForce = props.getProperty(PROP_FORCE_OVERRIDE)?.trim()?.toBooleanStrictOrNull() ?: false
+            if (applyDefaultUserAgent(storedCustom, storedForce)) {
+                GetSource.unregisterAllSources()
+            }
+        }.onFailure { e ->
+            logger.warn(e) { "Failed to load persisted User-Agent settings from $file" }
+        }
+    }
+
+    private fun saveUserAgentSettings() {
+        val file = resolveUserAgentStorageFile() ?: return
+        runCatching {
+            file.parent?.let { Files.createDirectories(it) }
+            val props =
+                Properties().apply {
+                    setProperty(PROP_CUSTOM_USER_AGENT, customUserAgent.value)
+                    setProperty(PROP_FORCE_OVERRIDE, forceOverrideUserAgent.value.toString())
+                }
+            val tmpFile = file.resolveSibling("${file.fileName}.tmp")
+            Files.newBufferedWriter(tmpFile, StandardCharsets.UTF_8).use { writer ->
+                props.store(writer, "Suwayomi custom User-Agent settings")
+            }
+            try {
+                Files.move(tmpFile, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: Exception) {
+                Files.move(tmpFile, file, StandardCopyOption.REPLACE_EXISTING)
+            }
+        }.onFailure { e ->
+            logger.warn(e) { "Failed to persist User-Agent settings to $file" }
         }
     }
 
@@ -89,7 +188,8 @@ class NetworkHelper(
                             maxSize = 5L * 1024 * 1024, // 5 MiB
                         ),
                     ).addInterceptor(UncaughtExceptionInterceptor())
-                    .addInterceptor(UserAgentInterceptor(::defaultUserAgentProvider))
+                    .addInterceptor(UserAgentInterceptor(::defaultUserAgentProvider, ::isForceOverrideUserAgent))
+                    .addInterceptor(ImageAcceptNegotiationInterceptor())
 
             // if (preferences.verboseLogging().get()) {
             val httpLoggingInterceptor =
@@ -108,8 +208,19 @@ class NetworkHelper(
             // }
 
             builder.addInterceptor(
-                CloudflareInterceptor(setUserAgent = { userAgent.value = it }),
+                CloudflareInterceptor(
+                    setUserAgent = { newUserAgent ->
+                        if (!forceOverrideUserAgent.value || customUserAgent.value.isBlank()) {
+                            setUserAgent(newUserAgent)
+                        } else {
+                            logger.debug {
+                                "Ignoring CloudflareInterceptor User-Agent update because forced custom User-Agent is active"
+                            }
+                        }
+                    },
+                ),
             )
+            builder.addInterceptor(TransientTlsRetryInterceptor())
 
             // when (preferences.dohProvider().get()) {
             //     PREF_DOH_CLOUDFLARE -> builder.dohCloudflare()
@@ -141,4 +252,13 @@ class NetworkHelper(
     @Deprecated("The regular client handles Cloudflare by default")
     @Suppress("UNUSED")
     val cloudflareClient by lazy { client }
+
+    companion object {
+        const val DEFAULT_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 10; K) " +
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36"
+        internal const val USER_AGENT_SETTINGS_FILE = "user-agent.properties"
+        private const val PROP_CUSTOM_USER_AGENT = "customUserAgent"
+        private const val PROP_FORCE_OVERRIDE = "forceOverride"
+    }
 }

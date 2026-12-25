@@ -608,7 +608,7 @@ class _HistoryPageState extends State<HistoryPage> {
               "cookie": EhNetwork().cookiesStr,
             if (comics_[i].type == HistoryType.ehentai ||
                 comics_[i].type == HistoryType.hitomi)
-              "User-Agent": webUA,
+              "User-Agent": effectiveWebUA,
             if (comics_[i].type == HistoryType.hitomi)
               "Referer": "https://hitomi.la/"
           },

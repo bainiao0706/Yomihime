@@ -5,9 +5,32 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/painting.dart';
+import 'package:pica_comic/foundation/image_loader/base_image_provider.dart';
 import 'package:pica_comic/foundation/image_manager.dart';
 import 'package:pica_comic/foundation/log.dart';
 import 'package:pica_comic/suwayomi/suwayomi_models.dart';
+
+class LocalImageCacheClearResult {
+  const LocalImageCacheClearResult({
+    required this.removedCount,
+    required this.failedCount,
+    required this.skippedActiveTempCount,
+  });
+
+  final int removedCount;
+  final int failedCount;
+  final int skippedActiveTempCount;
+}
+
+class _ProgressWrite {
+  _ProgressWrite(this.page, this.markRead);
+
+  int page;
+  final bool markRead;
+  final result = Completer<SuwayomiChapter>();
+}
 
 class SuwayomiClient {
   SuwayomiClient({
@@ -39,7 +62,69 @@ class SuwayomiClient {
   String? _sessionCookie;
   Future<void>? _refreshingFuture;
   static int _tmpFileSeq = 0;
+  static int _imageCacheGeneration = 0;
+  static int get imageCacheGeneration => _imageCacheGeneration;
+
+  @visibleForTesting
+  static Directory? debugImageCacheDirOverride;
+
+  @visibleForTesting
+  static void resetImageCacheGenerationForTesting() {
+    _imageCacheGeneration = 0;
+  }
+
   late final Dio _dio;
+
+  String get normalizedOrigin {
+    final uri = Uri.tryParse(baseUrl);
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+      return baseUrl.toLowerCase();
+    }
+    return '${uri.scheme.toLowerCase()}://${uri.host.toLowerCase()}:${_effectivePort(uri)}';
+  }
+
+  String get accountScope {
+    final normalizedUser = username.trim().toLowerCase();
+    final secret = switch (authMode) {
+      SuwayomiAuthMode.none => '',
+      SuwayomiAuthMode.basicAuth => password,
+      SuwayomiAuthMode.uiLogin =>
+        (accessToken != null && accessToken!.isNotEmpty)
+            ? accessToken!
+            : password,
+      SuwayomiAuthMode.simpleLogin =>
+        (_sessionCookie != null && _sessionCookie!.isNotEmpty)
+            ? _sessionCookie!
+            : password,
+    };
+    final secretHash = secret.isEmpty
+        ? ''
+        : sha256.convert(utf8.encode(secret)).toString().substring(0, 16);
+    return '${authMode.name}:$normalizedUser:$secretHash';
+  }
+
+  String buildDefaultImageCacheKey(
+    String url, {
+    bool includeGeneration = false,
+  }) {
+    final resolved = resolveUrl(url);
+    final base = 'origin=$normalizedOrigin|acct=$accountScope|url=$resolved';
+    return includeGeneration ? '$base|gen=$_imageCacheGeneration' : base;
+  }
+
+  String buildPageCacheKey({
+    required int mangaId,
+    required int chapterId,
+    required int page,
+    required String url,
+    String? revision,
+    bool includeGeneration = false,
+  }) {
+    final resolved = resolveUrl(url);
+    final base =
+        'origin=$normalizedOrigin|acct=$accountScope|manga=$mangaId|ch=$chapterId|page=$page|rev=${revision ?? ''}|url=$resolved';
+    return includeGeneration ? '$base|gen=$_imageCacheGeneration' : base;
+  }
 
   static String _normalizeBaseUrl(String raw) {
     final trimmed = raw.trim();
@@ -599,6 +684,49 @@ class SuwayomiClient {
     }
   }
 
+  // Share ordering across readers of the same chapter on this connection.
+  final _progress = <int, List<_ProgressWrite>>{};
+
+  Future<SuwayomiChapter> saveReadingProgress({
+    required int chapterId,
+    required int lastPageRead,
+    bool isRead = false,
+  }) {
+    final queue = _progress.putIfAbsent(chapterId, () => []);
+    // Never replace the in-flight request or discard a completion event.
+    if (!isRead && queue.length > 1 && !queue.last.markRead) {
+      queue.last.page = lastPageRead;
+      return queue.last.result.future;
+    }
+    final write = _ProgressWrite(lastPageRead, isRead);
+    queue.add(write);
+    if (queue.length == 1) unawaited(_drainProgress(chapterId, queue));
+    return write.result.future;
+  }
+
+  Future<void> _drainProgress(int id, List<_ProgressWrite> queue) async {
+    while (queue.isNotEmpty) {
+      final write = queue.first;
+      try {
+        write.result.complete(await updateChapter(
+          chapterId: id,
+          lastPageRead: write.page,
+          isRead: write.markRead ? true : null,
+        ));
+      } catch (error, stack) {
+        write.result.completeError(error, stack);
+      }
+      queue.removeAt(0);
+    }
+    _progress.remove(id);
+  }
+
+  Future<void> waitForReadingProgress(int id) async {
+    while (_progress.containsKey(id)) {
+      await _progress[id]!.last.result.future;
+    }
+  }
+
   Future<SuwayomiChapter> updateChapter({
     required int chapterId,
     bool? isRead,
@@ -732,6 +860,7 @@ class SuwayomiClient {
     bool copyBookmarks = true,
     bool copyTrackRecords = true,
     bool removeSourceFromLibrary = true,
+    void Function(List<String>)? onUnmatchedChapters,
   }) async {
     final data = await execute(
       '''
@@ -741,6 +870,7 @@ class SuwayomiClient {
           copiedCategoriesCount
           copiedChaptersCount
           copiedTrackRecordsCount
+          ${onUnmatchedChapters == null ? '' : 'unmatchedChapterNames'}
         }
       }
       ''',
@@ -758,6 +888,9 @@ class SuwayomiClient {
       },
     );
     final payload = data['migrateManga'] as Map<String, dynamic>;
+    onUnmatchedChapters?.call(
+      List<String>.from(payload['unmatchedChapterNames'] as List),
+    );
     final target = SuwayomiManga.fromJson(
       payload['targetManga'] as Map<String, dynamic>,
       resolveUrl,
@@ -839,32 +972,57 @@ class SuwayomiClient {
     );
   }
 
-  Future<List<String>> fetchChapterPages(int chapterId) async {
+  Future<List<String>> fetchChapterPages(int chapterId) async =>
+      (await fetchReaderChapter(chapterId)).pages;
+
+  Future<({
+    List<String> pages,
+    SuwayomiChapter chapter,
+    ({int remotePage, String device})? conflict,
+  })> fetchReaderChapter(int chapterId, {bool skipProgressSync = false}) async {
+    await waitForReadingProgress(chapterId);
     LogManager.addLog(
       LogLevel.info,
       'Suwayomi',
       'fetchChapterPages(chapterId=$chapterId)',
     );
     final data = await execute(
-      r'''
-      mutation Pages($input: FetchChapterPagesInput!) {
-        fetchChapterPages(input: $input) { pages }
+      '''
+      mutation Pages(\$input: FetchChapterPagesInput!) {
+        fetchChapterPages(input: \$input) {
+          pages
+          chapter { $_chapterFields }
+          syncConflict { remotePage deviceName }
+        }
       }
       ''',
       variables: {
-        'input': {'chapterId': chapterId},
+        'input': {
+          'chapterId': chapterId,
+          if (skipProgressSync) 'skipProgressSync': true,
+        },
       },
     );
-    final pages =
-        ((data['fetchChapterPages'] as Map<String, dynamic>)['pages'] as List?) ??
-            const [];
+    final payload = data['fetchChapterPages'] as Map<String, dynamic>;
+    final pages = payload['pages'] as List? ?? const [];
+    final chapter = SuwayomiChapter.fromJson(
+        payload['chapter'] as Map<String, dynamic>, resolveUrl);
+    if (chapter.id != chapterId) throw StateError('章节进度与请求不符');
+    final conflict = payload['syncConflict'] as Map<String, dynamic>?;
     final resolved = pages.map((e) => resolveUrl(e.toString())).toList();
     LogManager.addLog(
       LogLevel.info,
       'Suwayomi',
       'fetchChapterPages(chapterId=$chapterId) -> ${resolved.length} pages',
     );
-    return resolved;
+    return (
+      pages: resolved,
+      chapter: chapter,
+      conflict: conflict == null ? null : (
+        remotePage: (conflict['remotePage'] as num).toInt(),
+        device: conflict['deviceName'] as String,
+      ),
+    );
   }
 
   Future<List<SuwayomiChapter>> getRecentUpdates({int first = 80}) async {
@@ -1126,14 +1284,20 @@ class SuwayomiClient {
   Future<List<SuwayomiSourcePreference>> updateSourcePreference({
     required String sourceId,
     required int position,
+    String? key,
+    String? preferenceType,
     bool? switchState,
     bool? checkBoxState,
     String? editTextState,
     String? listState,
     List<String>? multiSelectState,
   }) async {
+    final trimmedPreferenceType = preferenceType?.trim();
     final change = <String, dynamic>{
       'position': position,
+      if (key != null && key.isNotEmpty) 'key': key,
+      if (trimmedPreferenceType != null && trimmedPreferenceType.isNotEmpty)
+        'preferenceType': trimmedPreferenceType,
       if (switchState != null) 'switchState': switchState,
       if (checkBoxState != null) 'checkBoxState': checkBoxState,
       if (editTextState != null) 'editTextState': editTextState,
@@ -1225,6 +1389,38 @@ class SuwayomiClient {
     return raw
         .map((e) => SuwayomiSourceCookie.fromJson(e as Map<String, dynamic>))
         .toList();
+  }
+
+  Future<({String userAgent, String customUserAgent, bool forceOverride})>
+      setDefaultUserAgent({
+    required String userAgent,
+    bool? forceOverride,
+  }) async {
+    final input = <String, dynamic>{
+      'userAgent': userAgent.trim(),
+      if (forceOverride != null) 'forceOverride': forceOverride,
+    };
+    final data = await execute(
+      r'''
+      mutation SetDefaultUserAgent($input: SetDefaultUserAgentInput!) {
+        setDefaultUserAgent(input: $input) {
+          userAgent
+          customUserAgent
+          forceOverride
+        }
+      }
+      ''',
+      variables: {'input': input},
+    );
+    final raw = data['setDefaultUserAgent'] as Map<String, dynamic>?;
+    if (raw == null) {
+      throw Exception('后端未返回 setDefaultUserAgent 结果');
+    }
+    return (
+      userAgent: (raw['userAgent'] as String?) ?? '',
+      customUserAgent: (raw['customUserAgent'] as String?) ?? '',
+      forceOverride: raw['forceOverride'] == true,
+    );
   }
 
   Future<int> clearSourceCookies(String sourceId) async {
@@ -1818,31 +2014,107 @@ class SuwayomiClient {
     return controller.stream;
   }
 
-  static Directory _imageCacheDir() => Directory(
+  static Directory _imageCacheDir() =>
+      debugImageCacheDirOverride ??
+      Directory(
         '${Directory.systemTemp.path}${Platform.pathSeparator}yomihime_suwayomi_img_cache',
       );
 
-  static Future<int> clearDiskImageCache() async {
-    final cacheDir = _imageCacheDir();
-    if (!await cacheDir.exists()) return 0;
+  static String get imageCacheDirPath => _imageCacheDir().path;
+
+  static bool _isActiveTempCacheFile(String fileName) {
+    final lower = fileName.toLowerCase();
+    return lower.contains('.tmp.') ||
+        lower.endsWith('.tmp') ||
+        lower.endsWith('.part') ||
+        lower.endsWith('.download') ||
+        lower.endsWith('.staging');
+  }
+
+  static void evictMemoryImageCache() {
+    BaseImageProvider.clearCache();
+    try {
+      final imageCache = PaintingBinding.instance.imageCache;
+      imageCache.clear();
+      imageCache.clearLiveImages();
+    } catch (_) {
+      // Headless/non-widget test environments may not initialize PaintingBinding.
+    }
+  }
+
+  static Future<LocalImageCacheClearResult> clearDiskImageCacheDetailed({
+    Directory? cacheDirOverride,
+    Future<void> Function(File file)? deleteFile,
+    bool evictMemory = true,
+  }) async {
+    _imageCacheGeneration++;
+    if (evictMemory) {
+      evictMemoryImageCache();
+    }
+    final cacheDir = cacheDirOverride ?? _imageCacheDir();
+    if (!await cacheDir.exists()) {
+      return const LocalImageCacheClearResult(
+        removedCount: 0,
+        failedCount: 0,
+        skippedActiveTempCount: 0,
+      );
+    }
     var removed = 0;
+    var failed = 0;
+    var skippedActiveTemp = 0;
     await for (final entity in cacheDir.list(followLinks: false)) {
-      if (entity is File) {
-        try {
+      if (entity is! File) continue;
+      final name = entity.path.split(RegExp(r'[\\/]')).last;
+      if (_isActiveTempCacheFile(name)) {
+        skippedActiveTemp++;
+        continue;
+      }
+      try {
+        if (deleteFile != null) {
+          await deleteFile(entity);
+        } else {
           await entity.delete();
-          removed++;
-        } catch (_) {}
+        }
+        removed++;
+      } on FileSystemException catch (e) {
+        failed++;
+        LogManager.addLog(
+          LogLevel.warning,
+          'Suwayomi',
+          '清除本地图片缓存文件失败: ${entity.path} ($e)',
+        );
+      } catch (e) {
+        failed++;
+        LogManager.addLog(
+          LogLevel.warning,
+          'Suwayomi',
+          '清除本地图片缓存文件异常: ${entity.path} ($e)',
+        );
       }
     }
-    return removed;
+    return LocalImageCacheClearResult(
+      removedCount: removed,
+      failedCount: failed,
+      skippedActiveTempCount: skippedActiveTemp,
+    );
   }
+
+  static Future<int> clearDiskImageCache() async =>
+      (await clearDiskImageCacheDetailed()).removedCount;
 
   /// Downloads an authenticated page image into a short SHA-256 cached temp file
   /// and also yields in-memory bytes for PicaComic's StreamImageProvider.
-  Stream<DownloadProgress> loadAuthenticatedImage(String url) async* {
+  Stream<DownloadProgress> loadAuthenticatedImage(
+    String url, {
+    String? cacheKey,
+    Directory? cacheDirOverride,
+  }) async* {
     final resolved = resolveUrl(url);
-    final digest = sha256.convert(utf8.encode(resolved)).toString();
-    final cacheDir = _imageCacheDir();
+    final effectiveKey = (cacheKey != null && cacheKey.isNotEmpty)
+        ? 'origin=$normalizedOrigin|acct=$accountScope|key=$cacheKey'
+        : buildDefaultImageCacheKey(resolved);
+    final digest = sha256.convert(utf8.encode(effectiveKey)).toString();
+    final cacheDir = cacheDirOverride ?? _imageCacheDir();
     if (!cacheDir.existsSync()) cacheDir.createSync(recursive: true);
     final file = File('${cacheDir.path}${Platform.pathSeparator}$digest.img');
     if (file.existsSync() && file.lengthSync() > 0) {
@@ -1850,6 +2122,7 @@ class SuwayomiClient {
       yield DownloadProgress(cached.length, cached.length, resolved, file.path, cached);
       return;
     }
+    final startGen = imageCacheGeneration;
     final res = await _dio.get<List<int>>(
       resolved,
       options: Options(
@@ -1869,28 +2142,48 @@ class SuwayomiClient {
       throw Exception('$hint: $resolved');
     }
     final bytes = Uint8List.fromList(raw);
+    if (startGen != imageCacheGeneration) {
+      yield DownloadProgress(bytes.length, bytes.length, resolved, '', bytes);
+      return;
+    }
     final tmpFile = File(
       '${cacheDir.path}${Platform.pathSeparator}$digest.img.tmp.$pid.${_tmpFileSeq++}',
     );
+    var persistedPath = '';
     try {
       await tmpFile.writeAsBytes(bytes, flush: true);
-      try {
-        await tmpFile.rename(file.path);
-      } on FileSystemException {
-        if (await file.exists()) {
-          await file.delete();
+      if (startGen == imageCacheGeneration) {
+        try {
+          await tmpFile.rename(file.path);
+          persistedPath = file.path;
+        } on FileSystemException {
+          if (startGen == imageCacheGeneration) {
+            if (await file.exists()) {
+              await file.delete();
+            }
+            if (startGen == imageCacheGeneration) {
+              await tmpFile.rename(file.path);
+              persistedPath = file.path;
+            }
+          }
         }
-        await tmpFile.rename(file.path);
       }
-    } catch (_) {
-      try {
-        if (await tmpFile.exists()) {
-          await tmpFile.delete();
-        }
-      } catch (_) {}
-      rethrow;
+    } finally {
+      if (persistedPath.isEmpty) {
+        try {
+          if (await tmpFile.exists()) {
+            await tmpFile.delete();
+          }
+        } catch (_) {}
+      }
     }
-    yield DownloadProgress(bytes.length, bytes.length, resolved, file.path, bytes);
+    yield DownloadProgress(
+      bytes.length,
+      bytes.length,
+      resolved,
+      persistedPath,
+      bytes,
+    );
   }
 
   Future<Map<String, dynamic>> _executeMultipartUpload({

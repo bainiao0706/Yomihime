@@ -36,6 +36,7 @@ import suwayomi.tachidesk.manga.model.table.SourceMetaTable
 import suwayomi.tachidesk.manga.model.table.SourceTable
 import uy.kohesive.injekt.injectLazy
 import xyz.nulldev.androidcompat.androidimpl.CustomContext
+import java.util.concurrent.ConcurrentHashMap
 
 object Source {
     private val logger = KotlinLogging.logger {}
@@ -43,20 +44,28 @@ object Source {
     suspend fun getSourceList(): List<SourceDataClass> {
         return suspendTransaction {
             SourceTable.selectAll().mapNotNull {
-                val catalogueSource = getSourceOrNull(it[SourceTable.id].value) ?: return@mapNotNull null
+                val sourceId = it[SourceTable.id].value
+                val catalogueSource = getSourceOrNull(sourceId) ?: return@mapNotNull null
                 val sourceExtension = ExtensionTable.selectAll().where { ExtensionTable.id eq it[SourceTable.extension] }.first()
 
-                SourceDataClass(
-                    id = it[SourceTable.id].value.toString(),
-                    name = it[SourceTable.name],
-                    lang = it[SourceTable.lang],
-                    iconUrl = proxyExtensionIconUrl(sourceExtension[ExtensionTable.pkgName]),
-                    supportsLatest = catalogueSource.supportsLatest,
-                    isConfigurable = catalogueSource is ConfigurableSource,
-                    isNsfw = it[SourceTable.contentWarning] >= ContentWarning.MIXED.ordinal,
-                    displayName = catalogueSource.toString(),
-                    baseUrl = runCatching { (catalogueSource as? HttpSource)?.baseUrl }.getOrNull(),
-                )
+                try {
+                    SourceDataClass(
+                        id = sourceId.toString(),
+                        name = it[SourceTable.name],
+                        lang = it[SourceTable.lang],
+                        iconUrl = proxyExtensionIconUrl(sourceExtension[ExtensionTable.pkgName]),
+                        supportsLatest = catalogueSource.supportsLatest,
+                        isConfigurable = catalogueSource is ConfigurableSource,
+                        isNsfw = it[SourceTable.contentWarning] >= ContentWarning.MIXED.ordinal,
+                        displayName = catalogueSource.toString(),
+                        baseUrl = runCatching { (catalogueSource as? HttpSource)?.baseUrl }.getOrNull(),
+                    )
+                } catch (e: LinkageError) {
+                    logger.warn(e) {
+                        "Skipping source $sourceId (${sourceExtension[ExtensionTable.pkgName]}) due to linkage error: ${e::class.java.simpleName}: ${e.message}"
+                    }
+                    null
+                }
             }
         }
     }
@@ -96,7 +105,76 @@ object Source {
         val props: Any,
     )
 
-    var preferenceScreenMap: MutableMap<Long, PreferenceScreen> = mutableMapOf()
+    val preferenceScreenMap: MutableMap<Long, PreferenceScreen> = ConcurrentHashMap()
+    private val preferenceCacheLock = Any()
+    private var globalPreferenceEpoch = 0L
+    private val preferenceEpochs = HashMap<Long, Long>()
+
+    fun clearSourcePreferences(sourceId: Long) {
+        synchronized(preferenceCacheLock) {
+            preferenceScreenMap.remove(sourceId)
+            preferenceEpochs[sourceId] = (preferenceEpochs[sourceId] ?: 0L) + 1L
+        }
+    }
+
+    fun clearAllSourcePreferences() {
+        synchronized(preferenceCacheLock) {
+            globalPreferenceEpoch += 1L
+            preferenceScreenMap.clear()
+            preferenceEpochs.clear()
+        }
+    }
+
+    internal fun preferenceCacheSize(): Int = preferenceScreenMap.size
+
+    internal fun clearPreferencesForClassLoader(loader: ClassLoader) {
+        synchronized(preferenceCacheLock) {
+            val matchingIds =
+                preferenceScreenMap.entries
+                    .filter { (_, screen) -> screenReferencesClassLoader(screen, loader) }
+                    .map { it.key }
+            matchingIds.forEach { sourceId ->
+                preferenceScreenMap.remove(sourceId)
+                preferenceEpochs[sourceId] = (preferenceEpochs[sourceId] ?: 0L) + 1L
+            }
+        }
+    }
+
+    private fun screenReferencesClassLoader(
+        screen: PreferenceScreen,
+        loader: ClassLoader,
+    ): Boolean {
+        if (screen.javaClass.classLoader === loader) return true
+        if (screen.sharedPreferences?.javaClass?.classLoader === loader) return true
+        if (screen.onChangeListener?.javaClass?.classLoader === loader) return true
+        if (screen.onClickListener?.javaClass?.classLoader === loader) return true
+        return screen.preferences.any { pref ->
+            pref.javaClass.classLoader === loader ||
+                pref.sharedPreferences?.javaClass?.classLoader === loader ||
+                pref.onChangeListener?.javaClass?.classLoader === loader ||
+                pref.onClickListener?.javaClass?.classLoader === loader
+        }
+    }
+
+    private fun capturePreferenceEpoch(sourceId: Long): Pair<Long, Long> =
+        synchronized(preferenceCacheLock) {
+            globalPreferenceEpoch to (preferenceEpochs[sourceId] ?: 0L)
+        }
+
+    private fun publishPreferenceScreen(
+        sourceId: Long,
+        screen: PreferenceScreen,
+        startEpoch: Pair<Long, Long>,
+    ): Boolean =
+        synchronized(preferenceCacheLock) {
+            val currentGlobal = globalPreferenceEpoch
+            val currentSource = preferenceEpochs[sourceId] ?: 0L
+            if (currentGlobal != startEpoch.first || currentSource != startEpoch.second) {
+                return@synchronized false
+            }
+            preferenceScreenMap[sourceId] = screen
+            true
+        }
 
     /**
      *  Gets a source's PreferenceScreen, puts the result into [preferenceScreenMap]
@@ -106,7 +184,8 @@ object Source {
             PreferenceObject(it::class.java.simpleName, it)
         }
 
-    suspend fun getSourcePreferencesRaw(sourceId: Long): List<Preference> {
+    private suspend fun loadPreferenceScreen(sourceId: Long): PreferenceScreen? {
+        val startEpoch = capturePreferenceEpoch(sourceId)
         val source = getSourceOrStub(sourceId)
 
         if (source is ConfigurableSource) {
@@ -117,17 +196,38 @@ object Source {
 
             source.setupPreferenceScreen(screen)
 
-            preferenceScreenMap[sourceId] = screen
+            publishPreferenceScreen(sourceId, screen, startEpoch)
 
-            return screen.preferences
+            return screen
         }
-        return emptyList()
+        return null
     }
+
+    suspend fun getSourcePreferencesRaw(sourceId: Long): List<Preference> =
+        loadPreferenceScreen(sourceId)?.preferences?.toList() ?: emptyList()
 
     data class SourcePreferenceChange(
         val position: Int,
         val value: String,
+        val key: String? = null,
+        val preferenceType: String? = null,
     )
+
+    internal fun preferenceTypeMatches(
+        preference: Preference,
+        expectedType: String,
+    ): Boolean {
+        val trimmed = expectedType.trim()
+        if (trimmed.isEmpty()) return false
+        val actualSimpleName = preference::class.java.simpleName
+        val actualCanonical =
+            when (actualSimpleName) {
+                "SwitchPreferenceCompat" -> "SwitchPreference"
+                else -> actualSimpleName
+            }
+        return trimmed.equals(actualSimpleName, ignoreCase = true) ||
+            trimmed.equals(actualCanonical, ignoreCase = true)
+    }
 
     private val jsonMapper: JsonMapper by injectLazy()
 
@@ -135,6 +235,8 @@ object Source {
         sourceId: Long,
         position: Int,
         value: String,
+        expectedKey: String? = null,
+        expectedType: String? = null,
         getValue: (Preference) -> Any = { pref ->
             when (pref.defaultValueType) {
                 "String" -> value
@@ -145,18 +247,30 @@ object Source {
         },
     ) {
         val screen =
-            preferenceScreenMap[sourceId] ?: run {
-                kotlinx.coroutines.runBlocking { getSourcePreferencesRaw(sourceId) }
-                preferenceScreenMap[sourceId]
-            } ?: throw IllegalArgumentException("Source $sourceId is not configurable")
+            preferenceScreenMap[sourceId]
+                ?: kotlinx.coroutines.runBlocking { loadPreferenceScreen(sourceId) }
+                ?: throw IllegalArgumentException("Source $sourceId is not configurable")
 
-        if (position !in screen.preferences.indices) {
+        val preferences = screen.preferences.toList()
+        if (position !in preferences.indices) {
             throw IllegalArgumentException(
-                "Preference position $position is out of bounds (0..${screen.preferences.lastIndex}) for source $sourceId",
+                "Preference position $position is out of bounds (0..${preferences.lastIndex}) for source $sourceId",
             )
         }
 
-        val pref = screen.preferences[position]
+        val pref = preferences[position]
+
+        if (expectedKey != null && pref.key != expectedKey) {
+            throw IllegalArgumentException(
+                "Preference key mismatch at position $position for source $sourceId: expected '$expectedKey' but found '${pref.key}'",
+            )
+        }
+
+        if (expectedType != null && !preferenceTypeMatches(pref, expectedType)) {
+            throw IllegalArgumentException(
+                "Preference type mismatch at position $position for source $sourceId: expected '$expectedType' but found '${pref::class.java.simpleName}'",
+            )
+        }
 
         if (!pref.isEnabled) {
             return

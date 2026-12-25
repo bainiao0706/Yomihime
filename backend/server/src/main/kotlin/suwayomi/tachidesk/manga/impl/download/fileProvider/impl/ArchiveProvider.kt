@@ -11,7 +11,6 @@ import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.jetbrains.exposed.v1.jdbc.update
 import suwayomi.tachidesk.manga.impl.download.fileProvider.ChaptersFilesProvider
 import suwayomi.tachidesk.manga.impl.download.fileProvider.FileType
-import suwayomi.tachidesk.manga.impl.util.getChapterCachePath
 import suwayomi.tachidesk.manga.impl.util.getChapterCbzPath
 import suwayomi.tachidesk.manga.impl.util.getChapterDownloadPath
 import suwayomi.tachidesk.manga.impl.util.getMangaDownloadDir
@@ -75,10 +74,9 @@ class ArchiveProvider(
         extractCbzFile(outputFile, chapterDownloadFolder)
     }
 
-    override suspend fun handleSuccessfulDownload() {
+    override suspend fun handleSuccessfulDownload(files: List<File>) {
         val mangaDownloadFolder = File(getMangaDownloadDir(mangaId))
         val outputFile = File(getChapterCbzPath(mangaId, chapterId))
-        val chapterCacheFolder = File(getChapterCachePath(mangaId, chapterId))
 
         withContext(Dispatchers.IO) {
             mangaDownloadFolder.mkdirs()
@@ -87,7 +85,7 @@ class ArchiveProvider(
                 ZipArchiveOutputStream(Files.newOutputStream(temporaryArchive)).use { zipOut ->
                     zipOut.setMethod(ZipArchiveOutputStream.DEFLATED)
                     zipOut.setLevel(Deflater.DEFAULT_COMPRESSION)
-                    chapterCacheFolder.listFiles().orEmpty().filter { it.isFile && it.extension != "tmp" }.sortedBy { it.name }.forEach {
+                    files.forEach {
                         val entry = ZipArchiveEntry(it.name)
                         entry.time = 0L
                         zipOut.putArchiveEntry(entry)
@@ -100,10 +98,6 @@ class ArchiveProvider(
                 Files.move(temporaryArchive, outputFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
             } finally {
                 Files.deleteIfExists(temporaryArchive)
-            }
-
-            if (chapterCacheFolder.isDirectory) {
-                chapterCacheFolder.deleteRecursively()
             }
         }
     }

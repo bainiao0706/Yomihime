@@ -371,6 +371,8 @@ class SourceMutation {
         val editTextState: String? = null,
         val listState: String? = null,
         val multiSelectState: List<String>? = null,
+        val key: String? = null,
+        val preferenceType: String? = null,
     )
 
     data class UpdateSourcePreferenceInput(
@@ -391,7 +393,13 @@ class SourceMutation {
         val (clientMutationId, sourceId, change) = input
 
         return future {
-            Source.setSourcePreference(sourceId, change.position, "") { preference ->
+            Source.setSourcePreference(
+                sourceId = sourceId,
+                position = change.position,
+                value = "",
+                expectedKey = change.key,
+                expectedType = change.preferenceType,
+            ) { preference ->
                 when (preference) {
                     is SwitchPreferenceCompat -> change.switchState
                     is CheckBoxPreference -> change.checkBoxState
@@ -401,7 +409,9 @@ class SourceMutation {
                     else -> throw IllegalArgumentException(
                         "Preference at position ${change.position} (${preference::class.simpleName}) is read-only",
                     )
-                } ?: throw Exception("Expected change to ${preference::class.simpleName}")
+                } ?: throw IllegalArgumentException(
+                    "Expected change to ${preference::class.simpleName} at position ${change.position}",
+                )
             }
 
             UpdateSourcePreferencePayload(
@@ -516,6 +526,35 @@ class SourceMutation {
                 clearedCount = clearedCount,
             )
         }
+
+    data class SetDefaultUserAgentInput(
+        val clientMutationId: String? = null,
+        val userAgent: String,
+        val forceOverride: Boolean? = null,
+    )
+
+    data class SetDefaultUserAgentPayload(
+        val clientMutationId: String?,
+        val userAgent: String,
+        val customUserAgent: String,
+        val forceOverride: Boolean,
+    )
+
+    @RequireAuth
+    @RequirePermissions(UserPermission.MANAGE_SOURCE_PREFERENCES)
+    fun setDefaultUserAgent(input: SetDefaultUserAgentInput): SetDefaultUserAgentPayload {
+        val networkHelper = Injekt.get<NetworkHelper>()
+        networkHelper.setDefaultUserAgent(
+            newUserAgent = input.userAgent,
+            forceOverride = input.forceOverride,
+        )
+        return SetDefaultUserAgentPayload(
+            clientMutationId = input.clientMutationId,
+            userAgent = networkHelper.defaultUserAgentProvider(),
+            customUserAgent = networkHelper.customUserAgentProvider(),
+            forceOverride = networkHelper.isForceOverrideUserAgent(),
+        )
+    }
 
     companion object {
         private const val ONE_YEAR_MILLIS = 365L * 86_400_000L

@@ -3,6 +3,10 @@ part of 'comic_reading_page.dart';
 abstract class ReadingData {
   ReadingData();
 
+  Future<bool?> Function(int local, int remote, String device)? chooseRemotePage;
+  int? resumePage(int ep) => null;
+  bool get recordHistory => true;
+
   /// 仅在当前阅读会话中显示原图。
   bool showOriginalPages = false;
 
@@ -134,6 +138,9 @@ abstract class ReadingData {
     bool immediate = false,
     bool isTwoPage = false,
   }) {}
+
+  /// Stop pending chapter loads from applying side effects after navigation.
+  void invalidateEpisodeLoad() {}
 
   /// Optional cleanup hook invoked when the reader page is disposed.
   void dispose() {}

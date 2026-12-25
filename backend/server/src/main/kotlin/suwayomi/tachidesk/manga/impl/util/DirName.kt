@@ -123,6 +123,15 @@ suspend fun getChapterCachePath(
     chapterId: Int,
 ): String = applicationDirs.tempMangaCacheRoot + "/" + getChapterDir(mangaId, chapterId)
 
+internal suspend fun getChapterStagingPath(
+    mangaId: Int,
+    chapterId: Int,
+    pageCount: Int,
+): String {
+    val chapter = "${applicationDirs.dataRoot}/${getChapterDir(mangaId, chapterId)}"
+    return "${applicationDirs.tempRoot}/download-staging/${chapter.hashCode()}-$mangaId-$chapterId-$pageCount"
+}
+
 private fun updateDir(
     currentDir: String,
     newDir: String,

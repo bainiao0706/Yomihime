@@ -15,6 +15,7 @@ import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.online.HttpSource
 import graphql.schema.DataFetchingEnvironment
+import io.github.oshai.kotlinlogging.KotlinLogging
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.jetbrains.exposed.v1.core.ResultRow
@@ -153,11 +154,14 @@ fun collectSourceCookiesFromUrls(urls: List<HttpUrl>): List<SourceCookieType> {
         }
 }
 
+private val sourceTypeLogger = KotlinLogging.logger {}
+
 @Suppress("ktlint:standard:function-naming")
 suspend fun SourceType(row: ResultRow): SourceType? {
+    val sourceId = row[SourceTable.id].value
     val catalogueSource =
         GetSource
-            .getSourceOrNull(row[SourceTable.id].value)
+            .getSourceOrNull(sourceId)
             ?: return null
     val sourceExtension =
         if (row.hasValue(ExtensionTable.id)) {
@@ -169,7 +173,14 @@ suspend fun SourceType(row: ResultRow): SourceType? {
                 .first()
         }
 
-    return SourceType(row, sourceExtension, catalogueSource)
+    return try {
+        SourceType(row, sourceExtension, catalogueSource)
+    } catch (e: LinkageError) {
+        sourceTypeLogger.warn(e) {
+            "Skipping source $sourceId (${sourceExtension[ExtensionTable.pkgName]}) due to linkage error: ${e::class.java.simpleName}: ${e.message}"
+        }
+        null
+    }
 }
 
 data class SourceNodeList(

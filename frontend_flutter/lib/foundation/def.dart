@@ -19,6 +19,13 @@ enum ComicType {
 const String webUA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36";
 
+String customGlobalUA = '';
+
+String get effectiveWebUA {
+  final trimmed = customGlobalUA.trim();
+  return trimmed.isNotEmpty ? trimmed : webUA;
+}
+
 //App版本
 const appVersion = "5.1.3-fix";
 

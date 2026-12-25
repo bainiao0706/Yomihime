@@ -1,9 +1,9 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:desktop_webview_window/desktop_webview_window.dart';
 import 'package:flutter/material.dart';
 import 'package:pica_comic/foundation/app.dart';
+import 'package:pica_comic/foundation/windows_webview.dart';
 import 'package:pica_comic/network/http_client.dart';
 import 'package:pica_comic/suwayomi/suwayomi_models.dart';
 import 'package:pica_comic/suwayomi/suwayomi_service.dart';
@@ -361,6 +361,7 @@ class _SuwayomiSourceSettingsPageState
 
   Future<void> _applyPrefChange({
     required int position,
+    SuwayomiSourcePreference? target,
     bool? switchState,
     bool? checkBoxState,
     String? editTextState,
@@ -368,7 +369,7 @@ class _SuwayomiSourceSettingsPageState
     List<String>? multiSelectState,
   }) async {
     final targetPref =
-        _preferences.where((p) => p.position == position).firstOrNull;
+        target ?? _preferences.where((p) => p.position == position).firstOrNull;
     setState(() {
       _saving = true;
       _error = null;
@@ -378,6 +379,8 @@ class _SuwayomiSourceSettingsPageState
       final updated = await service.client.updateSourcePreference(
         sourceId: _source.id,
         position: position,
+        key: targetPref?.key,
+        preferenceType: targetPref?.typeName,
         switchState: switchState,
         checkBoxState: checkBoxState,
         editTextState: editTextState,
@@ -505,7 +508,11 @@ class _SuwayomiSourceSettingsPageState
       ctrl.dispose();
     }
     if (result != null) {
-      await _applyPrefChange(position: pref.position, editTextState: result);
+      await _applyPrefChange(
+        position: pref.position,
+        target: pref,
+        editTextState: result,
+      );
     }
   }
 
@@ -554,7 +561,11 @@ class _SuwayomiSourceSettingsPageState
       ),
     );
     if (result != null) {
-      await _applyPrefChange(position: pref.position, listState: result);
+      await _applyPrefChange(
+        position: pref.position,
+        target: pref,
+        listState: result,
+      );
     }
   }
 
@@ -613,6 +624,7 @@ class _SuwayomiSourceSettingsPageState
     if (result != null) {
       await _applyPrefChange(
         position: pref.position,
+        target: pref,
         multiSelectState: result,
       );
     }
@@ -633,7 +645,7 @@ class _SuwayomiSourceSettingsPageState
   Future<void> _openWebViewLogin() async {
     final loginUrl = _source.loginUrl;
     if (loginUrl == null) return;
-    if (!Platform.isWindows || !(await WebviewWindow.isWebviewAvailable())) {
+    if (!Platform.isWindows || !(await isWindowsWebViewAvailable())) {
       if (!mounted) return;
       setState(() => _error = '未检测到 Windows Edge WebView2 运行时，请使用「手动配置 Cookie」');
       return;
@@ -646,37 +658,54 @@ class _SuwayomiSourceSettingsPageState
 
     try {
       final host = Uri.parse(loginUrl).host;
-      final wv = await WebviewWindow.create(
-        configuration: CreateConfiguration(
-          useWindowPositionAndSize: true,
-          userDataFolderWindows: '${App.dataPath}\\webview',
-          title: '${_source.name} - 登录完成后直接关闭此窗口即可同步',
-          proxy: await getProxy(),
-        ),
+      final proxy = sanitizeWebViewProxy(await getProxy());
+      final userDataFolder = '${App.dataPath}\\webview';
+      ensureWebViewDataFolder(userDataFolder);
+      var lastUrl = loginUrl;
+      final customUa = service.customUserAgent.trim();
+      final wv = await WindowsWebViewWindow.open(
+        url: loginUrl,
+        userDataFolder: userDataFolder,
+        title: '${_source.name} - 登录完成后直接关闭此窗口即可同步',
+        proxy: proxy,
+        userAgent: customUa.isNotEmpty ? customUa : null,
+        onUrlChanged: (u) {
+          if (u.startsWith('http://') || u.startsWith('https://')) {
+            lastUrl = u;
+          }
+        },
       );
       var latestCookies = <Map<String, dynamic>>[];
       var polling = false;
       final client = service.client;
 
       Future<void> pollCookies() async {
-        if (polling) return;
+        if (polling || wv.isClosed) return;
         polling = true;
         try {
-          final all = await wv.getAllCookies();
+          final seen = <String>{};
           final collected = <Map<String, dynamic>>[];
-          for (final c in all) {
-            final domain = _cleanNullBytes(c.domain);
-            final name = _cleanNullBytes(c.name);
-            final value = _cleanNullBytes(c.value);
-            final path = _cleanNullBytes(c.path);
-            if (name.isEmpty) continue;
-            if (_domainMatchesHost(host, domain)) {
-              collected.add({
-                'name': name,
-                'value': value,
-                'domain': domain,
-                'path': path.isEmpty ? '/' : path,
-              });
+          final urls = <String>{loginUrl, lastUrl};
+          for (final targetUrl in urls) {
+            final targetHost = Uri.tryParse(targetUrl)?.host ?? host;
+            final list = await wv.getCookies(targetUrl);
+            for (final c in list) {
+              final domain = _cleanNullBytes(c.domain ?? targetHost);
+              final name = _cleanNullBytes(c.name);
+              final value = _cleanNullBytes(c.value?.toString() ?? '');
+              final path = _cleanNullBytes(c.path ?? '/');
+              if (name.isEmpty) continue;
+              if (_domainMatchesHost(host, domain)) {
+                final normalizedPath = path.isEmpty ? '/' : path;
+                final key = '$domain\x00$normalizedPath\x00$name';
+                if (!seen.add(key)) continue;
+                collected.add({
+                  'name': name,
+                  'value': value,
+                  'domain': domain,
+                  'path': normalizedPath,
+                });
+              }
             }
           }
           if (collected.isNotEmpty) {
@@ -694,7 +723,6 @@ class _SuwayomiSourceSettingsPageState
         (_) => pollCookies(),
       );
       try {
-        wv.launch(loginUrl, triggerOnUrlRequestEvent: false);
         await wv.onClose;
       } finally {
         _cookiePollTimer?.cancel();
@@ -833,6 +861,7 @@ class _SuwayomiSourceSettingsPageState
               ? null
               : (v) => _applyPrefChange(
                     position: pref.position,
+                    target: pref,
                     switchState: v,
                   ),
         );
@@ -847,6 +876,7 @@ class _SuwayomiSourceSettingsPageState
                   if (v != null) {
                     _applyPrefChange(
                       position: pref.position,
+                      target: pref,
                       checkBoxState: v,
                     );
                   }

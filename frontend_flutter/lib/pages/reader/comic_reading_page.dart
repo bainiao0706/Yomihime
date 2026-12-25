@@ -253,6 +253,7 @@ class ComicReadingPage extends StatelessWidget {
   }
 
   _updateHistory(ComicReadingPageLogic? logic, bool updateMePage) {
+    if (!readingData.recordHistory) return;
     if (readingData.hasEp) {
       if (logic!.order == 1 && logic.index == 1) {
         history.ep = 0;
@@ -281,19 +282,13 @@ class ComicReadingPage extends StatelessWidget {
     }
     history.maxPage = logic.length;
     HistoryManager().saveReadHistory(history, updateMePage);
-    readingData.onReadingProgress(
-      logic.order,
-      logic.index,
-      logic.urls.length,
-      immediate: updateMePage,
-      isTwoPage: logic.readingMethod.isTwoPage,
-    );
+    logic.reportReadingProgress(immediate: updateMePage);
   }
 
   History _findOrCreateHistory(ReadingData readingData) {
     final historyManager = HistoryManager();
     final target = readingData.historyTarget;
-    final history = historyManager.findSync(target);
+    final history = readingData.recordHistory ? historyManager.findSync(target) : null;
     if (history != null) {
       return history;
     }
@@ -307,7 +302,7 @@ class ComicReadingPage extends StatelessWidget {
       0,
       target,
     );
-    unawaited(historyManager.addHistory(newHistory));
+    if (readingData.recordHistory) unawaited(historyManager.addHistory(newHistory));
     return newHistory;
   }
 
@@ -441,11 +436,13 @@ class ComicReadingPage extends StatelessWidget {
       ComicImage.clear();
       StateController.remove<ComicReadingPageLogic>();
       // 更新本地收藏
-      LocalFavoritesManager()
-          .onReadEnd(readingData.favoriteId, readingData.favoriteType);
-      LocalFavoritesManager()
-          .markAsRead(readingData.favoriteId, readingData.favoriteType);
-      updateFollowUpdatesUI();
+      if (readingData.recordHistory) {
+        LocalFavoritesManager()
+            .onReadEnd(readingData.favoriteId, readingData.favoriteType);
+        LocalFavoritesManager()
+            .markAsRead(readingData.favoriteId, readingData.favoriteType);
+        updateFollowUpdatesUI();
+      }
       // 保存历史记录并释放数据源资源（必须在 disposeResources 之前）
       _updateHistory(logic, true);
       readingData.dispose();
@@ -459,7 +456,7 @@ class ComicReadingPage extends StatelessWidget {
       }
       // 更新漫画详情页面
       Future.microtask(() {
-        if (BaseComicPage.tagsStack.isNotEmpty) {
+        if (readingData.recordHistory && BaseComicPage.tagsStack.isNotEmpty) {
           BaseComicPage.tagsStack.last.updateHistory(history);
         }
       });
@@ -488,7 +485,6 @@ class ComicReadingPage extends StatelessWidget {
         ),
         body: StateBuilder<ComicReadingPageLogic>(builder: (logic) {
           if (logic.isLoading) {
-            history.readEpisode.add(logic.order);
             loadInfo(logic);
             return const Center(
               child: CircularProgressIndicator(),
@@ -763,25 +759,38 @@ class ComicReadingPage extends StatelessWidget {
   }
 
   void loadInfo(ComicReadingPageLogic logic) async {
-    logic.urls = [];
-    var res = await readingData.loadEp(logic.order);
-    if (res.error) {
-      logic.errorMessage = res.errorMessage;
-    } else {
-      logic.urls = res.data;
-    }
-    logic.isLoading = false;
-    logic.update();
-    if (logic.jumpToLastPageOnChapterLoad) {
-      logic.jumpToLastPageOnChapterLoad = false;
-      // 章节内容构建完成后再跳转到末尾
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (logic.urls.isEmpty) {
-          return;
-        }
-        logic.jumpToPage(logic.urls.length);
-      });
-    }
+    final ep = logic.order;
+    final requestId = logic.beginEpisodeLoad(ep);
+    if (requestId == null) return;
+    if (readingData.recordHistory) history.readEpisode.add(ep);
+    readingData.chooseRemotePage = (local, remote, device) async {
+      final context = _scaffoldKey.currentContext;
+      if (context == null || !logic.isCurrentEpisodeLoad(requestId, ep)) {
+        return null;
+      }
+      return showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          title: const Text('选择阅读进度'),
+          content: Text('本地读到第 $local 页，$device 读到第 $remote 页。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text('保留本地第 $local 页'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text('使用远端第 $remote 页'),
+            ),
+          ],
+        ),
+      );
+    };
+    final res = await readingData.loadEp(ep);
+    if (!logic.isCurrentEpisodeLoad(requestId, ep)) return;
+    final resume = res.error ? null : readingData.resumePage(ep);
+    logic.finishEpisodeLoad(requestId, ep, res, resumePage: resume);
   }
 
   Widget buildEpsView() {
