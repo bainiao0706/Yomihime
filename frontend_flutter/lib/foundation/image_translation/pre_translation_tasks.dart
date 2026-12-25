@@ -18,6 +18,7 @@ import 'package:pica_comic/foundation/image_manager.dart';
 import 'package:pica_comic/foundation/log.dart';
 import 'package:pica_comic/network/custom_download_model.dart';
 import 'package:pica_comic/network/download.dart';
+import 'package:pica_comic/suwayomi/suwayomi_service.dart';
 
 enum PreTranslationTaskStatus { running, paused, completed, canceled, failed }
 
@@ -1321,6 +1322,16 @@ class PreTranslationTaskManager with ChangeNotifier {
     PreTranslationTask task,
     PreTranslationChapter chapter,
   ) async {
+    if (task.sourceKey.startsWith('suwayomi_')) {
+      final id = int.tryParse(chapter.eid);
+      if (id == null) throw const FormatException('Suwayomi 章节编号无效');
+      final pages = await SuwayomiService.instance.client
+          .fetchChapterPages(id).timeout(_pageFetchTimeout);
+      if (pages.isEmpty) throw StateError('Suwayomi 章节未返回图片');
+      TranslationStore().recordChapterPageCount(
+          task.sourceKey, task.cid, chapter.eid, pages.length);
+      return pages;
+    }
     var manager = DownloadManager();
     var downloadId = manager.generateId(task.sourceKey, task.cid);
     var downloaded = await manager.getComicOrNull(downloadId);
@@ -1381,7 +1392,8 @@ class PreTranslationTaskManager with ChangeNotifier {
     String eid,
     String imageKey,
   ) async {
-    if (imageKey.startsWith('file://')) {
+    final suwayomi = task.sourceKey.startsWith('suwayomi_');
+    if (!suwayomi && imageKey.startsWith('file://')) {
       return await File.fromUri(Uri.parse(imageKey)).readAsBytes();
     }
     await _ImageRateLimit.gate.acquire(
@@ -1395,12 +1407,14 @@ class PreTranslationTaskManager with ChangeNotifier {
       //   - stream.timeout catches a transfer that goes completely silent,
       //   - the deadline catches one that trickles bytes forever without ending.
       var deadline = DateTime.now().add(_pageFetchTimeout);
-      var stream = ImageManager().getCustomImage(
-        imageKey,
-        task.cid,
-        eid == '0' ? task.cid : eid,
-        task.sourceKey,
-      );
+      var stream = suwayomi
+          ? SuwayomiService.instance.client.loadAuthenticatedImage(imageKey)
+          : ImageManager().getCustomImage(
+              imageKey,
+              task.cid,
+              eid == '0' ? task.cid : eid,
+              task.sourceKey,
+            );
       await for (var event in stream.timeout(
         _pageFetchTimeout,
         onTimeout: (sink) => sink.addError(

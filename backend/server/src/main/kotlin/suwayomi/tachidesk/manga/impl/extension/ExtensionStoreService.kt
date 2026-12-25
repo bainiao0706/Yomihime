@@ -15,6 +15,7 @@ import kotlinx.serialization.decodeFromByteArray
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.okio.decodeFromBufferedSource
 import kotlinx.serialization.protobuf.ProtoBuf
+import okhttp3.HttpUrl
 import okio.BufferedSource
 import okio.buffer
 import okio.gzip
@@ -80,10 +81,11 @@ object ExtensionStoreService {
                     }
 
                 if (networkStore is NetworkLegacyExtensionRepo && networkStore.indexV2 != null) {
-                    return fetch(networkStore.indexV2)
+                    return fetch(response.request.url.resolveResource(networkStore.indexV2))
                 }
 
-                networkStore.toExtensionStore(updatedIndexUrl)
+                val store = networkStore.toExtensionStore(updatedIndexUrl)
+                store.copy(extensionListUrl = store.extensionListUrl?.let { response.request.url.resolveResource(it) })
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
@@ -235,7 +237,7 @@ object ExtensionStoreService {
                                 source.readByteArray(),
                             )
                         }
-                    }.toExtensionInfos(store)
+                    }.toExtensionInfos(store).resolveResources(response.request.url)
                 }
             } else if (!store.isLegacy) {
                 val response = network.client.newCall(GET(store.indexUrl)).awaitSuccess()
@@ -246,7 +248,7 @@ object ExtensionStoreService {
 
                         else -> protoBuf.decodeFromByteArray<NetworkExtensionStore>(source.readByteArray())
                     }.extensionList!!
-                        .toExtensionInfos(store)
+                        .toExtensionInfos(store).resolveResources(response.request.url)
                 }
             } else {
                 val storeBaseUrl = store.indexUrl.removeSuffix("/repo.json")
@@ -259,6 +261,18 @@ object ExtensionStoreService {
             }
         return extensions
     }
+
+    private fun HttpUrl.resolveResource(value: String): String =
+        if (value.isBlank()) value else resolve(value)?.toString() ?: value
+
+    private fun List<ExtensionInfo>.resolveResources(base: HttpUrl): List<ExtensionInfo> =
+        map { info ->
+            info.copy(
+                apkUrl = base.resolveResource(info.apkUrl),
+                jarUrl = info.jarUrl?.let { base.resolveResource(it) },
+                iconUrl = base.resolveResource(info.iconUrl),
+            )
+        }
 
     private fun BufferedSource.decompressIfGzipped(): BufferedSource {
         val isGzip =

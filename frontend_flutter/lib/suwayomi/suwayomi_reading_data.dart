@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:pica_comic/foundation/def.dart';
 import 'package:pica_comic/foundation/image_manager.dart';
 import 'package:pica_comic/foundation/local_favorites.dart';
+import 'package:pica_comic/foundation/image_translation/translation_store.dart';
 import 'package:pica_comic/network/res.dart';
 import 'package:pica_comic/pages/reader/comic_reading_page.dart';
 import 'package:pica_comic/suwayomi/suwayomi_models.dart';
@@ -89,6 +90,8 @@ class SuwayomiReadingData extends ReadingData {
       if (pages.isEmpty) {
         return const Res.error('该章节未返回图片');
       }
+      TranslationStore().recordChapterPageCount(
+          sourceKey, id, chapter.id.toString(), pages.length);
       // Best-effort mark reading progress timestamp on backend (skip in incognito mode)
       if (!SuwayomiService.instance.incognitoMode) {
         if (chapter.lastPageRead == 0) {

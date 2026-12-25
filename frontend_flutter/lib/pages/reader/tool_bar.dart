@@ -662,7 +662,7 @@ extension ToolBar on ComicReadingPage {
 
   ({List<String> cacheKeys, InpaintMode mode})? _currentTranslationTargets(
       ComicReadingPageLogic logic) {
-    if (!ImageTranslationService.enabledFor(
+    if (!ImageTranslationService.isEnabledForComic(
             logic.data.id, logic.data.sourceKey) ||
         logic.urls.isEmpty) {
       return null;
@@ -702,7 +702,7 @@ extension ToolBar on ComicReadingPage {
   /// 与 Venera 一致：原图/译文切换、失败重试和当前屏幕页面的翻译进度。
   List<Widget> buildTranslationControls(
       ComicReadingPageLogic logic, BuildContext context) {
-    if (!ImageTranslationService.enabledFor(
+    if (!ImageTranslationService.isEnabledForComic(
         logic.data.id, logic.data.sourceKey)) {
       return const [];
     }
@@ -725,6 +725,21 @@ extension ToolBar on ComicReadingPage {
       ),
     );
 
+    widgets.add(PopupMenuButton<bool>(
+      tooltip: '保存译图',
+      icon: const Icon(Icons.download_outlined),
+      onSelected: (batch) {
+        if (batch) {
+          exportTranslatedChapter();
+        } else {
+          saveCurrentImage(translatedOnly: true);
+        }
+      },
+      itemBuilder: (_) => const [
+        PopupMenuItem(value: false, child: Text('保存译图')),
+        PopupMenuItem(value: true, child: Text('保存当前章节已翻译图片')),
+      ],
+    ));
     if (targets != null && !logic.showOriginalPages) {
       PageTranslationStatus statusOf(String key) =>
           service.statusOf(key, targets.mode);
@@ -749,6 +764,16 @@ extension ToolBar on ComicReadingPage {
             ),
           ),
         );
+      } else if (!ImageTranslationService.isReadyForComic(
+          logic.data.id, logic.data.sourceKey) &&
+          targets.cacheKeys.any((key) => statusOf(key) == PageTranslationStatus.idle)) {
+        final reason = !LlmTranslator.isConfigured
+            ? '请配置翻译服务' : '请检查文字检测和识别模型';
+        widgets.add(IconButton(
+          tooltip: reason,
+          icon: const Icon(Icons.warning_amber),
+          onPressed: () => showToast(message: reason),
+        ));
       } else if (targets.cacheKeys.any(
         (key) => statusOf(key) == PageTranslationStatus.translating,
       )) {
@@ -766,7 +791,9 @@ extension ToolBar on ComicReadingPage {
       final retranslateKey = targets.cacheKeys
           .where((key) => statusOf(key) == PageTranslationStatus.translated)
           .firstOrNull;
-      if (retranslateKey != null) {
+      if (retranslateKey != null &&
+          ImageTranslationService.isReadyForComic(
+              logic.data.id, logic.data.sourceKey)) {
         widgets.add(
           Padding(
             padding: const EdgeInsets.fromLTRB(10, 0, 0, 0),
@@ -850,8 +877,7 @@ extension ToolBar on ComicReadingPage {
     for (var key in cacheKeys) {
       service.clearFailure(key, mode);
     }
-    PaintingBinding.instance.imageCache.clear();
-    PaintingBinding.instance.imageCache.clearLiveImages();
+    // clearFailure advances only the failed pages' provider revisions.
     logic.refreshTranslatedImages();
     logic.update(["ToolBar"]);
     if (error != null) showToast(message: error);

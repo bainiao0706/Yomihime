@@ -466,6 +466,8 @@ class ComicReadingPageLogic extends StateController {
 
   void toggleShowOriginalPages() {
     data.showOriginalPages = !data.showOriginalPages;
+    stopAggressivePreload();
+    _requestedPages.clear();
     PaintingBinding.instance.imageCache.clear();
     PaintingBinding.instance.imageCache.clearLiveImages();
     refreshTranslatedImages();
@@ -473,8 +475,8 @@ class ComicReadingPageLogic extends StateController {
   }
 
   void refreshTranslatedImages() {
-    stopAggressivePreload();
-    _requestedPages.clear();
+    if (_disposed || isLoading) return;
+    // Preserve the preload cursor as individual page notifications arrive.
     update();
   }
 
@@ -973,6 +975,9 @@ class ComicReadingPageLogic extends StateController {
   late final void Function() openEpsView;
 
   void Function()? saveCurrentImageCallback;
+  void Function()? saveTranslatedCallback;
+  void Function()? exportTranslatedCallback;
+  bool exportingTranslations = false;
 
   void Function()? shareCurrentImageCallback;
 }

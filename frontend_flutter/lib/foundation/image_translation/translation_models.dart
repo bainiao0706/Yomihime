@@ -265,7 +265,12 @@ abstract class TranslationModels {
 
   static final _readyCache = <String, bool>{};
 
-  static void invalidateReadyCache() => _readyCache.clear();
+  static final availability = ValueNotifier<int>(0);
+
+  static void invalidateReadyCache() {
+    _readyCache.clear();
+    availability.value++;
+  }
 }
 
 /// Ordered recognition engines for [sourceLang], limited to [installed].
@@ -296,8 +301,7 @@ List<String> resolveOcrEngines(
 String describeModelCheck(ModelCheckException e) {
   return switch (e.failure) {
     ModelCheckFailure.cannotRun =>
-      "The model could not run. Check that it is an ONNX file and the input height matches."
-          .tl,
+      '模型运行失败：${e.detail ?? "请检查 ONNX 文件和输入高度"}',
     ModelCheckFailure.notRecognizer =>
       "This is not a text recognition model (PP-OCR rec).".tl,
     ModelCheckFailure.notDetector =>
@@ -332,24 +336,119 @@ class TranslationModelStore with ChangeNotifier {
     return _states.putIfAbsent(component.id, () => ModelDownloadState());
   }
 
+  static const hfEndpointSettingKey = 'imageTranslationHfEndpoint';
+  static const customUrlsSettingKey = 'imageTranslationCustomModelUrls';
+
   static String get hfEndpoint {
-    var value = appdata.translationSettings['imageTranslationHfEndpoint'];
-    if (value is String && value.isNotEmpty) {
-      return value;
+    var value = appdata.translationSettings[hfEndpointSettingKey];
+    if (value is String && value.trim().isNotEmpty) {
+      return _normalizeEndpoint(value);
     }
     return 'https://huggingface.co';
   }
 
+  static String _normalizeEndpoint(String raw) {
+    var trimmed = raw.trim();
+    while (trimmed.endsWith('/')) {
+      trimmed = trimmed.substring(0, trimmed.length - 1);
+    }
+    return trimmed;
+  }
+
+  static void setHfEndpoint(String raw) {
+    final normalized = _normalizeEndpoint(raw);
+    appdata.translationSettings[hfEndpointSettingKey] =
+        normalized.isEmpty ? 'https://huggingface.co' : normalized;
+    appdata.saveData();
+    instance.notifyListeners();
+  }
+
+  static String? customUrlOf(String componentId, String fileName) {
+    final root = appdata.translationSettings[customUrlsSettingKey];
+    if (root is! Map) return null;
+    final comp = root[componentId];
+    if (comp is! Map) return null;
+    final val = comp[fileName];
+    if (val is String && val.trim().isNotEmpty) {
+      return val.trim();
+    }
+    return null;
+  }
+
+  static bool hasCustomUrl(ModelComponent component) {
+    return component.files.any((f) => customUrlOf(component.id, f.name) != null);
+  }
+
+  static void setCustomUrl(String componentId, String fileName, String? rawUrl) {
+    final trimmed = rawUrl?.trim() ?? '';
+    final existing = appdata.translationSettings[customUrlsSettingKey];
+    final root = existing is Map
+        ? Map<String, dynamic>.from(
+            existing.map((k, v) => MapEntry(k.toString(), v)),
+          )
+        : <String, dynamic>{};
+    final compRaw = root[componentId];
+    final comp = compRaw is Map
+        ? Map<String, dynamic>.from(
+            compRaw.map((k, v) => MapEntry(k.toString(), v)),
+          )
+        : <String, dynamic>{};
+    if (trimmed.isEmpty) {
+      comp.remove(fileName);
+    } else {
+      comp[fileName] = trimmed;
+    }
+    if (comp.isEmpty) {
+      root.remove(componentId);
+    } else {
+      root[componentId] = comp;
+    }
+    appdata.translationSettings[customUrlsSettingKey] = root;
+    appdata.saveData();
+    TranslationModels.invalidateReadyCache();
+    instance.notifyListeners();
+  }
+
+  static List<String> resolvedUrlsFor(ModelComponent component, ModelFile file) {
+    final custom = customUrlOf(component.id, file.name);
+    final result = <String>[];
+    if (custom != null && custom.isNotEmpty) {
+      result.add(custom.replaceFirst('{hf}', hfEndpoint));
+    }
+    for (final u in file.urls) {
+      final expanded = u.replaceFirst('{hf}', hfEndpoint);
+      if (!result.contains(expanded)) {
+        result.add(expanded);
+      }
+    }
+    return result;
+  }
+
+  Future<void> importLocalFile(
+    ModelComponent component,
+    ModelFile file,
+    String sourcePath,
+  ) async {
+    final src = File(sourcePath);
+    if (!src.existsSync() || src.lengthSync() == 0) {
+      throw const FormatException('所选文件不存在或为空');
+    }
+    Directory(component.directory).createSync(recursive: true);
+    final target = File(component.filePath(file.name));
+    await src.copy(target.path);
+    TranslationWorker.instance.release();
+    TranslationModels.invalidateReadyCache();
+    notifyListeners();
+  }
+
   /// Model downloads are large one-shot transfers, so this stays a bare [Dio]
   /// (no shared cache / cookie / log interceptors, no total timeout) rather
-  /// than [AppDio]. The adapter is still the app's: dio's default `dart:io`
-  /// one honored none of the proxy / DNS / certificate settings, which made
-  /// every download fail behind a TLS-intercepting proxy while the rest of the
-  /// app kept working.
+  /// than [AppDio]. Keep the app adapter for custom DNS and redirects.
   Dio _createDio() {
     return Dio(
       BaseOptions(
         connectTimeout: const Duration(seconds: 30),
+        receiveTimeout: const Duration(minutes: 2),
         headers: {'User-Agent': webUA},
         followRedirects: true,
         maxRedirects: 10,
@@ -421,10 +520,9 @@ class TranslationModelStore with ChangeNotifier {
         var temp = File('${target.path}.part');
         Object? lastError;
         var ok = false;
-        for (var url in file.urls) {
-          url = url.replaceFirst('{hf}', hfEndpoint);
+        for (var url in resolvedUrlsFor(component, file)) {
           try {
-            await dio.download(
+            final response = await dio.download(
               url,
               temp.path,
               cancelToken: cancelToken,
@@ -438,11 +536,16 @@ class TranslationModelStore with ChangeNotifier {
                 notifyListeners();
               },
             );
+            final mime = response.headers.value('content-type') ?? '';
+            if (temp.lengthSync() == 0 || mime.contains('text/html') ||
+                mime.contains('application/json')) {
+              throw FormatException('下载内容无效：${file.name}');
+            }
             temp.renameSync(target.path);
             ok = true;
             break;
           } catch (e) {
-            temp.deleteIgnoreError();
+            await temp.deleteIgnoreError();
             if (cancelToken.isCancelled) {
               rethrow;
             }
@@ -501,6 +604,7 @@ class TranslationModelStore with ChangeNotifier {
     if (dir.existsSync()) {
       await dir.deleteIgnoreError(recursive: true);
     }
+    TranslationWorker.instance.release();
     _states.remove(component.id);
     TranslationModels.invalidateReadyCache();
     notifyListeners();

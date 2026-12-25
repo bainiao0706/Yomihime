@@ -1,10 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:pica_comic/foundation/image_translation/rate_limiter.dart';
 import 'package:pica_comic/foundation/log.dart';
-import 'package:pica_comic/network/app_dio.dart';
+import 'package:pica_comic/foundation/def.dart' show webUA;
 
 /// Translates recognized bubble texts through Google Translate's free endpoint,
 /// which needs no account and no API key.
@@ -113,15 +114,19 @@ abstract class PublicTranslator {
     void Function()? onSuccess,
     void Function()? onRateLimited,
   }) async {
+    // Dio's IO adapter uses HttpOverrides.global. Keep retries here so each
+    // attempt gets a fresh POST body and its own deadline.
     var dio = Dio(
       BaseOptions(
         connectTimeout: _connectTimeout,
+        sendTimeout: requestTimeout,
         receiveTimeout: requestTimeout,
+        headers: {'User-Agent': webUA, 'Accept': 'application/json'},
         responseType: ResponseType.plain,
         contentType: Headers.formUrlEncodedContentType,
         validateStatus: (status) => status != null && status < 500,
       ),
-    )..httpClientAdapter = AppHttpAdapter(false);
+    );
     try {
       const maxAttempts = 4;
       Object? lastError;
@@ -129,7 +134,11 @@ abstract class PublicTranslator {
         HttpErrorClass? cls;
         Duration? retryAfter;
         try {
-          var response = await dio.post(
+          final remaining = giveUpAt.difference(DateTime.now());
+          if (remaining <= Duration.zero) throw TimeoutException('翻译请求超时');
+          final limit = remaining < requestTimeout ? remaining : requestTimeout;
+          final token = CancelToken();
+          final response = await dio.post(
             _endpoint,
             queryParameters: {'client': _client, 'sl': 'auto', 'tl': target},
             // Repeated `q` fields, one per line. Sent as a body rather than in
@@ -139,7 +148,11 @@ abstract class PublicTranslator {
                 [for (var t in texts) 'q=${Uri.encodeQueryComponent(t)}'].join(
               '&',
             ),
-          );
+            cancelToken: token,
+          ).timeout(limit, onTimeout: () {
+            token.cancel();
+            throw TimeoutException('翻译请求超时', limit);
+          });
           var status = response.statusCode ?? 0;
           if (status == 200) {
             var parsed = _parse(response.data, texts.length);
@@ -171,7 +184,7 @@ abstract class PublicTranslator {
           onRateLimited?.call();
         }
         var wait = backoff(attempt, retryAfter: retryAfter);
-        if (DateTime.now().add(wait).isAfter(giveUpAt)) {
+        if (attempt + 1 == maxAttempts || DateTime.now().add(wait).isAfter(giveUpAt)) {
           break;
         }
         await Future.delayed(wait);
@@ -192,7 +205,7 @@ abstract class PublicTranslator {
     var raw = body is String ? body : jsonEncode(body);
     dynamic decoded;
     try {
-      decoded = jsonDecode(raw);
+      decoded = jsonDecode(raw.trim().replaceFirst(RegExp(r"^\)\]\}'\s*"), ''));
     } catch (_) {
       throw Exception('Translation response is not JSON');
     }
@@ -213,6 +226,9 @@ abstract class PublicTranslator {
       throw Exception(
         'Translation response has ${results.length} entries, expected $count',
       );
+    }
+    if (results.any((value) => value.trim().isEmpty)) {
+      throw const FormatException('Google 返回了空译文');
     }
     return results;
   }

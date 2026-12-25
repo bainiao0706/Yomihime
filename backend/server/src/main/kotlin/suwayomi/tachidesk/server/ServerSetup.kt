@@ -361,6 +361,7 @@ fun applicationSetup() {
         runMigrations(applicationDirs) {
             databaseUp()
         }
+        Extension.loadInstalledRuntime()
     }
 
 

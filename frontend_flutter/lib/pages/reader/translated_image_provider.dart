@@ -15,6 +15,8 @@ class TranslatedImageProvider
     this.legacyTranslationKey,
     this.translationConfig,
     this.translated, {
+    this.ready = true,
+    this.generation = 0,
     this.translationRevision = 0,
     this.comicTitle = '',
     this.comicCover = '',
@@ -31,6 +33,8 @@ class TranslatedImageProvider
   final String legacyTranslationKey;
   final TranslationConfig translationConfig;
   final bool translated;
+  final bool ready;
+  final int generation;
   final int translationRevision;
   final String comicTitle;
   final String comicCover;
@@ -57,15 +61,10 @@ class TranslatedImageProvider
 
   @override
   Future<Uint8List> load(StreamController<ImageChunkEvent> chunkEvents) async {
-    var imageBytes = await loadOriginal(onChunk: chunkEvents.add);
     var service = ImageTranslationService.instance;
-    var translatedFile =
-        await service.findTranslated(translationKey, translationConfig.mode);
-    if (translatedFile != null) {
-      service.markTranslated(translationKey, translationConfig.mode);
-      return translatedFile.readAsBytes();
-    }
-
+    Future<Uint8List>? original;
+    Future<Uint8List> read() =>
+        original ??= loadOriginal(onChunk: chunkEvents.add);
     var chapter = ImageTranslationService.chapterIdentity(
       cid: cid,
       sourceKey: sourceKey,
@@ -75,17 +74,19 @@ class TranslatedImageProvider
       comicCover: comicCover,
       chapterTitle: chapterTitle,
     );
-    var rendered = await service.renderStoredPage(
-      translationKey,
-      imageBytes,
-      translationConfig.mode,
-      chapter: chapter,
-      legacyCacheKey: legacyTranslationKey,
-    );
-    if (rendered != null) {
-      return rendered;
+    try {
+      final rendered = await service.renderStoredPage(
+        translationKey, read, translationConfig.mode,
+        chapter: chapter, legacyCacheKey: legacyTranslationKey,
+      );
+      if (rendered != null) return rendered;
+    } catch (e) {
+      final bytes = await read();
+      service.reportRenderFailure(translationKey, translationConfig.mode, e);
+      return bytes;
     }
 
+    final imageBytes = await read();
     if (ImageTranslationService.isReadyForLang(translationConfig.sourceLang)) {
       service.schedule(
         translationKey,
@@ -108,5 +109,5 @@ class TranslatedImageProvider
 
   @override
   String get key => '$imageKey@$translationKey#${translationConfig.mode.token}'
-      '@tr:$translated:$translationRevision';
+      '@tr:$translated:$translationRevision:$ready:$generation';
 }

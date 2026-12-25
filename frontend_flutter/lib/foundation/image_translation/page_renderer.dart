@@ -15,12 +15,11 @@ import 'package:pica_comic/foundation/image_translation/translation_types.dart';
 /// each region only gets a backing plate where the placed text would otherwise
 /// be hard to read against the artwork.
 Future<Uint8List> renderTranslatedPage(
-  Uint8List originalBytes,
   RgbaImage decoded,
   List<TranslatedRegion> regions, {
   InpaintMode mode = InpaintMode.smart,
 }) async {
-  var base = await _baseImage(originalBytes, decoded, mode);
+  var base = await _baseImage(decoded);
   try {
     var recorder = ui.PictureRecorder();
     var canvas = ui.Canvas(recorder);
@@ -33,8 +32,12 @@ Future<Uint8List> renderTranslatedPage(
       }
     }
     var picture = recorder.endRecording();
-    var rendered = await picture.toImage(decoded.width, decoded.height);
-    picture.dispose();
+    late final ui.Image rendered;
+    try {
+      rendered = await picture.toImage(decoded.width, decoded.height);
+    } finally {
+      picture.dispose();
+    }
     try {
       var data = await rendered.toByteData(format: ui.ImageByteFormat.png);
       if (data == null) {
@@ -49,40 +52,25 @@ Future<Uint8List> renderTranslatedPage(
   }
 }
 
-/// The base image to draw under the text. patch mode re-decodes the pristine
-/// original at the working resolution; the erase modes draw [decoded] itself,
-/// whose pixels were already cleaned by the inpainter.
-Future<ui.Image> _baseImage(
-  Uint8List originalBytes,
-  RgbaImage decoded,
-  InpaintMode mode,
-) async {
-  if (mode != InpaintMode.patch) {
-    var buffer = await ui.ImmutableBuffer.fromUint8List(decoded.pixels);
-    var descriptor = ui.ImageDescriptor.raw(
+/// Patch mode leaves the decoded pixels untouched. Reuse them in all modes.
+Future<ui.Image> _baseImage(RgbaImage decoded) async {
+  final buffer = await ui.ImmutableBuffer.fromUint8List(decoded.pixels);
+  ui.ImageDescriptor? descriptor;
+  ui.Codec? codec;
+  try {
+    descriptor = ui.ImageDescriptor.raw(
       buffer,
       width: decoded.width,
       height: decoded.height,
       pixelFormat: ui.PixelFormat.rgba8888,
     );
-    var codec = await descriptor.instantiateCodec();
-    var frame = await codec.getNextFrame();
-    codec.dispose();
-    descriptor.dispose();
+    codec = await descriptor.instantiateCodec();
+    return (await codec.getNextFrame()).image;
+  } finally {
+    codec?.dispose();
+    descriptor?.dispose();
     buffer.dispose();
-    return frame.image;
   }
-  var buffer = await ui.ImmutableBuffer.fromUint8List(originalBytes);
-  var descriptor = await ui.ImageDescriptor.encoded(buffer);
-  var codec = await descriptor.instantiateCodec(
-    targetWidth: decoded.width,
-    targetHeight: decoded.height,
-  );
-  var frame = await codec.getNextFrame();
-  codec.dispose();
-  descriptor.dispose();
-  buffer.dispose();
-  return frame.image;
 }
 
 ui.Rect _rectOf(TranslatedRegion region) => ui.Rect.fromLTRB(

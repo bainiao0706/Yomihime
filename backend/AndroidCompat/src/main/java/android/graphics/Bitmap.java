@@ -1,10 +1,19 @@
+/*
+ * Copyright (C) Contributors to the Suwayomi project
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
 package android.graphics;
 
 import android.annotation.ColorInt;
 import android.annotation.NonNull;
 import android.annotation.Nullable;
 import android.util.Log;
+import java.awt.AlphaComposite;
 import java.awt.Graphics2D;
+import java.awt.RenderingHints;
 import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -37,6 +46,31 @@ public final class Bitmap {
 
     public int getWidth() {
         return width;
+    }
+
+    public boolean hasAlpha() {
+        return image.getColorModel().hasAlpha();
+    }
+
+    public static Bitmap createScaledBitmap(Bitmap src, int dstWidth, int dstHeight, boolean filter) {
+        checkWidthHeight(dstWidth, dstHeight);
+        if (dstWidth == src.width && dstHeight == src.height) {
+            return src;
+        }
+
+        int type = src.hasAlpha() ? BufferedImage.TYPE_INT_ARGB : BufferedImage.TYPE_INT_RGB;
+        BufferedImage scaled = new BufferedImage(dstWidth, dstHeight, type);
+        Graphics2D graphics = scaled.createGraphics();
+        try {
+            graphics.setComposite(AlphaComposite.Src);
+            graphics.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                    filter ? RenderingHints.VALUE_INTERPOLATION_BILINEAR
+                           : RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+            graphics.drawImage(src.image, 0, 0, dstWidth, dstHeight, null);
+        } finally {
+            graphics.dispose();
+        }
+        return new Bitmap(scaled);
     }
 
     public enum CompressFormat {
