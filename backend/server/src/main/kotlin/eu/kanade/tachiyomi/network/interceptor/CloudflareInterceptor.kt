@@ -54,8 +54,12 @@ class CloudflareInterceptor(
         }
 
         if (!serverConfig.flareSolverrEnabled.value) {
+            val host = originalRequest.url.host
             originalResponse.close()
-            throw IOException("Cloudflare bypass currently disabled")
+            throw IOException(
+                "检测到站点 Cloudflare/人机验证（$host），请在「设置 → 高级 → Cloudflare 保护与手动验证」" +
+                    "或该图源设置中打开内置 WebView 手动完成认证后重试。",
+            )
         }
 
         logger.debug { "Cloudflare anti-bot is on, CloudflareInterceptor is kicking in..." }

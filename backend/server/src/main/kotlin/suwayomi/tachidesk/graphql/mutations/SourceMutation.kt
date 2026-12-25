@@ -39,6 +39,7 @@ import suwayomi.tachidesk.graphql.types.sourceCandidateHttpUrls
 import suwayomi.tachidesk.graphql.types.updateFilterList
 import suwayomi.tachidesk.manga.impl.MangaList.insertOrUpdate
 import suwayomi.tachidesk.manga.impl.Source
+import suwayomi.tachidesk.manga.impl.download.DownloadPathSettings
 import suwayomi.tachidesk.manga.impl.util.source.GetSource
 import suwayomi.tachidesk.manga.model.dataclass.ContentWarning
 import suwayomi.tachidesk.manga.model.table.MangaTable
@@ -553,6 +554,74 @@ class SourceMutation {
             userAgent = networkHelper.defaultUserAgentProvider(),
             customUserAgent = networkHelper.customUserAgentProvider(),
             forceOverride = networkHelper.isForceOverrideUserAgent(),
+        )
+    }
+
+    data class SetCloudflarePolicyInput(
+        val clientMutationId: String? = null,
+        val conservativeMode: Boolean,
+        val minIntervalMs: Int? = null,
+        val throttleImages: Boolean? = null,
+    )
+
+    data class SetCloudflarePolicyPayload(
+        val clientMutationId: String?,
+        val conservativeMode: Boolean,
+        val minIntervalMs: Int,
+        val throttleImages: Boolean,
+    )
+
+    @RequireAuth
+    @RequirePermissions(UserPermission.MANAGE_SOURCE_PREFERENCES)
+    fun setCloudflarePolicy(input: SetCloudflarePolicyInput): SetCloudflarePolicyPayload {
+        val networkHelper = Injekt.get<NetworkHelper>()
+        networkHelper.setCloudflarePolicy(
+            conservativeMode = input.conservativeMode,
+            minIntervalMs = input.minIntervalMs?.toLong() ?: networkHelper.getCloudflareMinIntervalMs(),
+            throttleImages = input.throttleImages ?: networkHelper.isCloudflareThrottleImages(),
+        )
+        return SetCloudflarePolicyPayload(
+            clientMutationId = input.clientMutationId,
+            conservativeMode = networkHelper.isCloudflareConservativeMode(),
+            minIntervalMs = networkHelper.getCloudflareMinIntervalMs().toInt(),
+            throttleImages = networkHelper.isCloudflareThrottleImages(),
+        )
+    }
+
+    data class SetDownloadPathPolicyInput(
+        val clientMutationId: String? = null,
+        val createSourceFolder: Boolean? = null,
+        val createMangaFolder: Boolean? = null,
+        val pathTemplate: String? = null,
+        val includeComicInfo: Boolean? = null,
+    )
+
+    data class SetDownloadPathPolicyPayload(
+        val clientMutationId: String?,
+        val createSourceFolder: Boolean,
+        val createMangaFolder: Boolean,
+        val pathTemplate: String,
+        val includeComicInfo: Boolean,
+        val previewPath: String,
+    )
+
+    @RequireAuth
+    @RequirePermissions(UserPermission.MANAGE_SOURCE_PREFERENCES)
+    fun setDownloadPathPolicy(input: SetDownloadPathPolicyInput): SetDownloadPathPolicyPayload {
+        val policy =
+            DownloadPathSettings.updatePolicy(
+                createSourceFolder = input.createSourceFolder,
+                createMangaFolder = input.createMangaFolder,
+                pathTemplate = input.pathTemplate,
+                includeComicInfo = input.includeComicInfo,
+            )
+        return SetDownloadPathPolicyPayload(
+            clientMutationId = input.clientMutationId,
+            createSourceFolder = policy.createSourceFolder,
+            createMangaFolder = policy.createMangaFolder,
+            pathTemplate = policy.pathTemplate,
+            includeComicInfo = policy.includeComicInfo,
+            previewPath = DownloadPathSettings.previewSamplePath(policy),
         )
     }
 

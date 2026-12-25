@@ -329,6 +329,18 @@ class SuwayomiService extends ChangeNotifier {
   String customUserAgent = '';
   bool forceOverrideUserAgent = false;
   String? lastUserAgentSyncError;
+  bool cloudflareConservativeMode = false;
+  int cloudflareMinIntervalMs = 800;
+  bool cloudflareThrottleImages = false;
+  String? lastCloudflarePolicySyncError;
+  bool downloadCreateSourceFolder = true;
+  bool downloadCreateMangaFolder = true;
+  String downloadPathTemplate = '';
+  bool downloadIncludeComicInfo = true;
+  bool downloadNotifyOnComplete = true;
+  String? lastDownloadPathPolicySyncError;
+  Timer? _downloadCompleteNotifyTimer;
+  int _pendingDownloadFinishedCount = 0;
   String dohProvider = 'none';
   int logLevel = 1;
   bool preloadCoverColors = false;
@@ -474,6 +486,22 @@ class SuwayomiService extends ChangeNotifier {
         (prefs.getString('suwayomi_custom_user_agent') ?? '').trim();
     forceOverrideUserAgent =
         prefs.getBool('suwayomi_force_override_user_agent') ?? false;
+    cloudflareConservativeMode =
+        prefs.getBool('suwayomi_cf_conservative_mode') ?? false;
+    cloudflareMinIntervalMs =
+        (prefs.getInt('suwayomi_cf_min_interval_ms') ?? 800).clamp(0, 5000);
+    cloudflareThrottleImages =
+        prefs.getBool('suwayomi_cf_throttle_images') ?? false;
+    downloadCreateSourceFolder =
+        prefs.getBool('suwayomi_dl_create_source_folder') ?? true;
+    downloadCreateMangaFolder =
+        prefs.getBool('suwayomi_dl_create_manga_folder') ?? true;
+    downloadPathTemplate =
+        (prefs.getString('suwayomi_dl_path_template') ?? '').trim();
+    downloadIncludeComicInfo =
+        prefs.getBool('suwayomi_dl_include_comic_info') ?? true;
+    downloadNotifyOnComplete =
+        prefs.getBool('suwayomi_dl_notify_on_complete') ?? true;
     customGlobalUA = customUserAgent;
     dohProvider = prefs.getString('suwayomi_doh_provider') ?? 'none';
     logLevel = (prefs.getInt('suwayomi_log_level') ?? 1).clamp(0, 2);
@@ -899,9 +927,32 @@ class SuwayomiService extends ChangeNotifier {
       if (!shouldSyncUa) {
         lastUserAgentSyncError = null;
       }
+      final shouldSyncCf = cloudflareConservativeMode ||
+          cloudflareMinIntervalMs != 800 ||
+          cloudflareThrottleImages;
+      if (!shouldSyncCf) {
+        lastCloudflarePolicySyncError = null;
+      }
+      final shouldSyncDlPath = !downloadCreateSourceFolder ||
+          !downloadCreateMangaFolder ||
+          downloadPathTemplate.isNotEmpty ||
+          !downloadIncludeComicInfo;
+      if (!shouldSyncDlPath) {
+        lastDownloadPathPolicySyncError = null;
+      }
       await Future.wait([
         if (shouldSyncUa)
           _syncUserAgentToBackend(
+            epoch: epoch,
+            activeClient: activeClient,
+          ),
+        if (shouldSyncCf)
+          _syncCloudflarePolicyToBackend(
+            epoch: epoch,
+            activeClient: activeClient,
+          ),
+        if (shouldSyncDlPath)
+          _syncDownloadPathPolicyToBackend(
             epoch: epoch,
             activeClient: activeClient,
           ),
@@ -1033,6 +1084,7 @@ class SuwayomiService extends ChangeNotifier {
         _wsFinishedPendingRefresh = true;
         downloadVersion++;
         unawaited(refreshDownloadedChapters());
+        _scheduleDownloadFinishedNotification();
       },
     ).listen(
       (event) {
@@ -2498,6 +2550,236 @@ class SuwayomiService extends ChangeNotifier {
     } else {
       lastUserAgentSyncError = null;
     }
+    notifyListeners();
+  }
+
+  Future<void> _syncCloudflarePolicyToBackend({
+    required int epoch,
+    required SuwayomiClient activeClient,
+    bool notify = true,
+  }) async {
+    try {
+      await activeClient.setCloudflarePolicy(
+        conservativeMode: cloudflareConservativeMode,
+        minIntervalMs: cloudflareMinIntervalMs,
+        throttleImages: cloudflareThrottleImages,
+      );
+      if (!_isSessionCurrent(epoch, activeClient)) return;
+      if (lastCloudflarePolicySyncError != null) {
+        lastCloudflarePolicySyncError = null;
+        if (notify) notifyListeners();
+      }
+    } catch (e) {
+      if (!_isSessionCurrent(epoch, activeClient)) return;
+      lastCloudflarePolicySyncError = e.toString();
+      LogManager.addLog(
+        LogLevel.warning,
+        'Suwayomi',
+        '同步 Cloudflare 保守请求策略到后端失败: $e',
+      );
+      if (notify) notifyListeners();
+    }
+  }
+
+  Future<void> setCloudflarePolicy({
+    bool? conservativeMode,
+    int? minIntervalMs,
+    bool? throttleImages,
+  }) async {
+    if (conservativeMode != null) {
+      cloudflareConservativeMode = conservativeMode;
+    }
+    if (minIntervalMs != null) {
+      cloudflareMinIntervalMs = minIntervalMs.clamp(0, 5000);
+    }
+    if (throttleImages != null) {
+      cloudflareThrottleImages = throttleImages;
+    }
+    final epoch = _connectionEpoch;
+    final activeClient = client;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(
+      'suwayomi_cf_conservative_mode',
+      cloudflareConservativeMode,
+    );
+    await prefs.setInt(
+      'suwayomi_cf_min_interval_ms',
+      cloudflareMinIntervalMs,
+    );
+    await prefs.setBool(
+      'suwayomi_cf_throttle_images',
+      cloudflareThrottleImages,
+    );
+    if (!_isSessionCurrent(epoch, activeClient)) return;
+    if (status.connected) {
+      await _syncCloudflarePolicyToBackend(
+        epoch: epoch,
+        activeClient: activeClient,
+        notify: false,
+      );
+      if (!_isSessionCurrent(epoch, activeClient)) return;
+    } else {
+      lastCloudflarePolicySyncError = null;
+    }
+    notifyListeners();
+  }
+
+  void _scheduleDownloadFinishedNotification() {
+    if (!Platform.isWindows || !downloadNotifyOnComplete) return;
+    _pendingDownloadFinishedCount++;
+    _downloadCompleteNotifyTimer?.cancel();
+    _downloadCompleteNotifyTimer = Timer(const Duration(seconds: 3), () {
+      final count = _pendingDownloadFinishedCount;
+      _pendingDownloadFinishedCount = 0;
+      if (count <= 0 || !downloadNotifyOnComplete) return;
+      final remaining = downloadQueue
+          .where((item) =>
+              item.state.toUpperCase() != 'ERROR' &&
+              !isMangaHiddenLocked(item.mangaId))
+          .length;
+      final body = remaining == 0
+          ? '已完成 $count 个章节下载'
+          : '已完成 $count 个章节下载，队列剩余 $remaining 项';
+      unawaited(SuwayomiWinNotify.show(title: 'Yomihime 下载', body: body));
+    });
+  }
+
+  /// Preview helper mirroring backend `DownloadPathSettings` rules.
+  String previewDownloadPath({
+    bool? createSourceFolder,
+    bool? createMangaFolder,
+    String? pathTemplate,
+  }) {
+    final useSource = createSourceFolder ?? downloadCreateSourceFolder;
+    final useManga = createMangaFolder ?? downloadCreateMangaFolder;
+    final tpl = (pathTemplate ?? downloadPathTemplate).trim();
+    String sanitize(String raw) => raw
+        .replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1F]'), '_')
+        .trim()
+        .replaceAll(RegExp(r'^\.+|\.+$'), '')
+        .trim();
+
+    if (tpl.isNotEmpty) {
+      final values = <String, String>{
+        'source': 'ExampleSource',
+        'sourceId': '123456',
+        'manga': '示例漫画',
+        'mangaId': '42',
+        'author': '示例作者',
+        'chapter': '第12话',
+        'chapterId': '108',
+        'chapterNumber': '12',
+        'scanlator': '汉化组',
+        'scanlatorPrefix': '汉化组_',
+      };
+      final segments = <String>[];
+      for (final raw in tpl.replaceAll(r'\', '/').split('/')) {
+        final trimmed = raw.trim();
+        if (trimmed.isEmpty || trimmed == '.' || trimmed == '..') continue;
+        final replaced = trimmed.replaceAllMapped(
+          RegExp(r'\{([a-zA-Z0-9_]+)\}'),
+          (m) => values[m.group(1)] ?? '',
+        );
+        final withoutDrive = replaced.replaceFirst(RegExp(r'^[a-zA-Z]:'), '');
+        final cleaned = sanitize(withoutDrive);
+        if (cleaned.isNotEmpty && cleaned != '.' && cleaned != '..') {
+          segments.add(cleaned);
+        }
+      }
+      if (segments.isNotEmpty) return segments.join('/');
+    }
+
+    final segments = <String>[];
+    if (useSource) segments.add('ExampleSource');
+    if (useManga) segments.add('示例漫画');
+    segments.add(useManga ? '汉化组_第12话' : '示例漫画 - 汉化组_第12话');
+    return segments.join('/');
+  }
+
+  Future<void> _syncDownloadPathPolicyToBackend({
+    required int epoch,
+    required SuwayomiClient activeClient,
+    bool notify = true,
+  }) async {
+    try {
+      await activeClient.setDownloadPathPolicy(
+        createSourceFolder: downloadCreateSourceFolder,
+        createMangaFolder: downloadCreateMangaFolder,
+        pathTemplate: downloadPathTemplate,
+        includeComicInfo: downloadIncludeComicInfo,
+      );
+      if (!_isSessionCurrent(epoch, activeClient)) return;
+      if (lastDownloadPathPolicySyncError != null) {
+        lastDownloadPathPolicySyncError = null;
+        if (notify) notifyListeners();
+      }
+    } catch (e) {
+      if (!_isSessionCurrent(epoch, activeClient)) return;
+      lastDownloadPathPolicySyncError = e.toString();
+      LogManager.addLog(
+        LogLevel.warning,
+        'Suwayomi',
+        '同步下载路径与命名规则到后端失败: $e',
+      );
+      if (notify) notifyListeners();
+    }
+  }
+
+  Future<void> setDownloadPathPolicy({
+    bool? createSourceFolder,
+    bool? createMangaFolder,
+    String? pathTemplate,
+    bool? includeComicInfo,
+  }) async {
+    if (createSourceFolder != null) {
+      downloadCreateSourceFolder = createSourceFolder;
+    }
+    if (createMangaFolder != null) {
+      downloadCreateMangaFolder = createMangaFolder;
+    }
+    if (pathTemplate != null) {
+      downloadPathTemplate = pathTemplate.trim();
+    }
+    if (includeComicInfo != null) {
+      downloadIncludeComicInfo = includeComicInfo;
+    }
+    final epoch = _connectionEpoch;
+    final activeClient = client;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(
+      'suwayomi_dl_create_source_folder',
+      downloadCreateSourceFolder,
+    );
+    await prefs.setBool(
+      'suwayomi_dl_create_manga_folder',
+      downloadCreateMangaFolder,
+    );
+    await prefs.setString(
+      'suwayomi_dl_path_template',
+      downloadPathTemplate,
+    );
+    await prefs.setBool(
+      'suwayomi_dl_include_comic_info',
+      downloadIncludeComicInfo,
+    );
+    if (!_isSessionCurrent(epoch, activeClient)) return;
+    if (status.connected) {
+      await _syncDownloadPathPolicyToBackend(
+        epoch: epoch,
+        activeClient: activeClient,
+        notify: false,
+      );
+      if (!_isSessionCurrent(epoch, activeClient)) return;
+    } else {
+      lastDownloadPathPolicySyncError = null;
+    }
+    notifyListeners();
+  }
+
+  Future<void> setDownloadNotifyOnComplete(bool value) async {
+    downloadNotifyOnComplete = value;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('suwayomi_dl_notify_on_complete', value);
     notifyListeners();
   }
 

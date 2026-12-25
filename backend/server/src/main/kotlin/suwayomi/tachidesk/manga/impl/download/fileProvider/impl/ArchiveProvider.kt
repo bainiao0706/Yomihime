@@ -75,12 +75,12 @@ class ArchiveProvider(
     }
 
     override suspend fun handleSuccessfulDownload(files: List<File>) {
-        val mangaDownloadFolder = File(getMangaDownloadDir(mangaId))
         val outputFile = File(getChapterCbzPath(mangaId, chapterId))
+        val targetParent = outputFile.parentFile ?: File(getMangaDownloadDir(mangaId))
 
         withContext(Dispatchers.IO) {
-            mangaDownloadFolder.mkdirs()
-            val temporaryArchive = Files.createTempFile(mangaDownloadFolder.toPath(), "chapter-", ".tmp")
+            targetParent.mkdirs()
+            val temporaryArchive = Files.createTempFile(targetParent.toPath(), "chapter-", ".tmp")
             try {
                 ZipArchiveOutputStream(Files.newOutputStream(temporaryArchive)).use { zipOut ->
                     zipOut.setMethod(ZipArchiveOutputStream.DEFLATED)

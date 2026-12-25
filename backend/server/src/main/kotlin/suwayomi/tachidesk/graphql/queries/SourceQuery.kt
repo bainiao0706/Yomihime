@@ -46,6 +46,7 @@ import suwayomi.tachidesk.graphql.server.primitives.greaterNotUnique
 import suwayomi.tachidesk.graphql.server.primitives.lessNotUnique
 import suwayomi.tachidesk.graphql.types.SourceNodeList
 import suwayomi.tachidesk.graphql.types.SourceType
+import suwayomi.tachidesk.manga.impl.download.DownloadPathSettings
 import suwayomi.tachidesk.manga.model.dataclass.ContentWarning
 import suwayomi.tachidesk.manga.model.table.SourceTable
 import suwayomi.tachidesk.server.JavalinSetup.future
@@ -61,6 +62,12 @@ class SourceQuery {
         val forceOverride: Boolean,
     )
 
+    data class CloudflarePolicyType(
+        val conservativeMode: Boolean,
+        val minIntervalMs: Int,
+        val throttleImages: Boolean,
+    )
+
     @RequireAuth
     fun defaultUserAgent(): DefaultUserAgentType {
         val networkHelper = Injekt.get<NetworkHelper>()
@@ -68,6 +75,36 @@ class SourceQuery {
             userAgent = networkHelper.defaultUserAgentProvider(),
             customUserAgent = networkHelper.customUserAgentProvider(),
             forceOverride = networkHelper.isForceOverrideUserAgent(),
+        )
+    }
+
+    data class DownloadPathPolicyType(
+        val createSourceFolder: Boolean,
+        val createMangaFolder: Boolean,
+        val pathTemplate: String,
+        val includeComicInfo: Boolean,
+        val previewPath: String,
+    )
+
+    @RequireAuth
+    fun cloudflarePolicy(): CloudflarePolicyType {
+        val networkHelper = Injekt.get<NetworkHelper>()
+        return CloudflarePolicyType(
+            conservativeMode = networkHelper.isCloudflareConservativeMode(),
+            minIntervalMs = networkHelper.getCloudflareMinIntervalMs().toInt(),
+            throttleImages = networkHelper.isCloudflareThrottleImages(),
+        )
+    }
+
+    @RequireAuth
+    fun downloadPathPolicy(): DownloadPathPolicyType {
+        val policy = DownloadPathSettings.currentPolicy()
+        return DownloadPathPolicyType(
+            createSourceFolder = policy.createSourceFolder,
+            createMangaFolder = policy.createMangaFolder,
+            pathTemplate = policy.pathTemplate,
+            includeComicInfo = policy.includeComicInfo,
+            previewPath = DownloadPathSettings.previewSamplePath(policy),
         )
     }
 

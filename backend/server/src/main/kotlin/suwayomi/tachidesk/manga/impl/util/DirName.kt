@@ -14,6 +14,7 @@ import kotlinx.coroutines.sync.withLock
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.transactions.suspendTransaction
+import suwayomi.tachidesk.manga.impl.download.DownloadPathSettings
 import suwayomi.tachidesk.manga.impl.util.source.GetSource
 import suwayomi.tachidesk.manga.model.dataclass.ChapterDataClass
 import suwayomi.tachidesk.manga.model.table.ChapterTable
@@ -33,36 +34,60 @@ private val logger = KotlinLogging.logger { }
 private fun getMangaDir(
     title: String,
     sourceName: String,
-): String {
-    val sourceDir = SafePath.buildValidFilename(sourceName)
-    val mangaDir = SafePath.buildValidFilename(title)
-
-    return "$sourceDir/$mangaDir"
-}
+    sourceId: String = "",
+    mangaId: String = "",
+    author: String? = null,
+): String =
+    DownloadPathSettings.renderRelativeMangaDir(
+        DownloadPathSettings.Context(
+            sourceName = sourceName,
+            sourceId = sourceId,
+            mangaTitle = title,
+            mangaId = mangaId,
+            author = author,
+        ),
+    )
 
 private suspend fun getMangaDir(mangaId: Int): String =
     suspendTransaction {
         val mangaEntry = MangaTable.selectAll().where { MangaTable.id eq mangaId }.first()
-        val source = GetSource.getSourceOrStub(mangaEntry[MangaTable.sourceReference])
+        val sourceId = mangaEntry[MangaTable.sourceReference]
+        val source = GetSource.getSourceOrStub(sourceId)
 
-        getMangaDir(mangaEntry[MangaTable.title], source.toString())
+        getMangaDir(
+            title = mangaEntry[MangaTable.title],
+            sourceName = source.toString(),
+            sourceId = sourceId.toString(),
+            mangaId = mangaId.toString(),
+            author = mangaEntry[MangaTable.author],
+        )
     }
 
 private suspend fun getChapterDir(
     mangaId: Int,
     title: String,
     scanlator: String?,
-): String {
-    val chapterDir =
-        SafePath.buildValidFilename(
-            when {
-                scanlator != null -> "${scanlator}_$title"
-                else -> title
-            },
+    chapterId: Int? = null,
+    chapterNumber: Float? = null,
+): String =
+    suspendTransaction {
+        val mangaEntry = MangaTable.selectAll().where { MangaTable.id eq mangaId }.first()
+        val sourceId = mangaEntry[MangaTable.sourceReference]
+        val source = GetSource.getSourceOrStub(sourceId)
+        DownloadPathSettings.renderRelativeChapterPath(
+            DownloadPathSettings.Context(
+                sourceName = source.toString(),
+                sourceId = sourceId.toString(),
+                mangaTitle = mangaEntry[MangaTable.title],
+                mangaId = mangaId.toString(),
+                author = mangaEntry[MangaTable.author],
+                chapterName = title,
+                chapterId = chapterId?.toString().orEmpty(),
+                chapterNumber = chapterNumber,
+                scanlator = scanlator,
+            ),
         )
-
-    return getMangaDir(mangaId) + "/" + chapterDir
-}
+    }
 
 private suspend fun getChapterDir(
     mangaId: Int,
@@ -73,33 +98,50 @@ private suspend fun getChapterDir(
 
         // Get manga directory and combine with chapter directory
         // Note: This creates a nested transaction, but Exposed handles this with useNestedTransactions=true
-        getChapterDir(mangaId, chapterEntry[ChapterTable.name], chapterEntry[ChapterTable.scanlator])
+        getChapterDir(
+            mangaId = mangaId,
+            title = chapterEntry[ChapterTable.name],
+            scanlator = chapterEntry[ChapterTable.scanlator],
+            chapterId = chapterId,
+            chapterNumber = chapterEntry[ChapterTable.chapter_number],
+        )
     }
+
+private fun joinRelative(
+    root: String,
+    relative: String,
+): String {
+    if (relative.isEmpty()) return root
+    val rootPath = Path(root).toAbsolutePath().normalize()
+    val resolved = rootPath.resolve(relative).normalize()
+    require(resolved.startsWith(rootPath)) { "Download path escapes root directory: $relative" }
+    return "$root/$relative"
+}
 
 fun getThumbnailDownloadPath(mangaId: Int): String = applicationDirs.thumbnailDownloadsRoot + "/$mangaId"
 
 fun getMangaDownloadDir(
     title: String,
     sourceName: String,
-): String = applicationDirs.mangaDownloadsRoot + "/" + getMangaDir(title, sourceName)
+): String = joinRelative(applicationDirs.mangaDownloadsRoot, getMangaDir(title, sourceName))
 
-suspend fun getMangaDownloadDir(mangaId: Int): String = applicationDirs.mangaDownloadsRoot + "/" + getMangaDir(mangaId)
+suspend fun getMangaDownloadDir(mangaId: Int): String = joinRelative(applicationDirs.mangaDownloadsRoot, getMangaDir(mangaId))
 
 fun getMangaCacheDir(
     title: String,
     sourceName: String,
-): String = applicationDirs.tempMangaCacheRoot + "/" + getMangaDir(title, sourceName)
+): String = joinRelative(applicationDirs.tempMangaCacheRoot, getMangaDir(title, sourceName))
 
 suspend fun getChapterDownloadPath(
     mangaId: Int,
     title: String,
     scanlator: String?,
-): String = applicationDirs.mangaDownloadsRoot + "/" + getChapterDir(mangaId, title, scanlator)
+): String = joinRelative(applicationDirs.mangaDownloadsRoot, getChapterDir(mangaId, title, scanlator))
 
 suspend fun getChapterDownloadPath(
     mangaId: Int,
     chapterId: Int,
-): String = applicationDirs.mangaDownloadsRoot + "/" + getChapterDir(mangaId, chapterId)
+): String = joinRelative(applicationDirs.mangaDownloadsRoot, getChapterDir(mangaId, chapterId))
 
 suspend fun getChapterCbzPath(
     mangaId: Int,

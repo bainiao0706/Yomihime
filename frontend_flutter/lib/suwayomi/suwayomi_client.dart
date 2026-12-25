@@ -1423,6 +1423,40 @@ class SuwayomiClient {
     );
   }
 
+  Future<({bool conservativeMode, int minIntervalMs, bool throttleImages})>
+      setCloudflarePolicy({
+    required bool conservativeMode,
+    int? minIntervalMs,
+    bool? throttleImages,
+  }) async {
+    final input = <String, dynamic>{
+      'conservativeMode': conservativeMode,
+      if (minIntervalMs != null) 'minIntervalMs': minIntervalMs,
+      if (throttleImages != null) 'throttleImages': throttleImages,
+    };
+    final data = await execute(
+      r'''
+      mutation SetCloudflarePolicy($input: SetCloudflarePolicyInput!) {
+        setCloudflarePolicy(input: $input) {
+          conservativeMode
+          minIntervalMs
+          throttleImages
+        }
+      }
+      ''',
+      variables: {'input': input},
+    );
+    final raw = data['setCloudflarePolicy'] as Map<String, dynamic>?;
+    if (raw == null) {
+      throw Exception('后端未返回 setCloudflarePolicy 结果');
+    }
+    return (
+      conservativeMode: raw['conservativeMode'] == true,
+      minIntervalMs: (raw['minIntervalMs'] as num?)?.toInt() ?? 800,
+      throttleImages: raw['throttleImages'] == true,
+    );
+  }
+
   Future<int> clearSourceCookies(String sourceId) async {
     final data = await execute(
       r'''
@@ -1795,6 +1829,81 @@ class SuwayomiClient {
     return (
       s?['downloadsPath'] as String? ?? '',
       s?['downloadAsCbz'] as bool? ?? false,
+    );
+  }
+
+  Future<
+      ({
+        bool createSourceFolder,
+        bool createMangaFolder,
+        String pathTemplate,
+        bool includeComicInfo,
+        String previewPath,
+      })> getDownloadPathPolicy() async {
+    final data = await execute('''
+      query DownloadPathPolicy {
+        downloadPathPolicy {
+          createSourceFolder
+          createMangaFolder
+          pathTemplate
+          includeComicInfo
+          previewPath
+        }
+      }
+    ''');
+    final raw = data['downloadPathPolicy'] as Map<String, dynamic>?;
+    return (
+      createSourceFolder: raw?['createSourceFolder'] as bool? ?? true,
+      createMangaFolder: raw?['createMangaFolder'] as bool? ?? true,
+      pathTemplate: raw?['pathTemplate'] as String? ?? '',
+      includeComicInfo: raw?['includeComicInfo'] as bool? ?? true,
+      previewPath: raw?['previewPath'] as String? ?? '',
+    );
+  }
+
+  Future<
+      ({
+        bool createSourceFolder,
+        bool createMangaFolder,
+        String pathTemplate,
+        bool includeComicInfo,
+        String previewPath,
+      })> setDownloadPathPolicy({
+    bool? createSourceFolder,
+    bool? createMangaFolder,
+    String? pathTemplate,
+    bool? includeComicInfo,
+  }) async {
+    final input = <String, dynamic>{
+      if (createSourceFolder != null) 'createSourceFolder': createSourceFolder,
+      if (createMangaFolder != null) 'createMangaFolder': createMangaFolder,
+      if (pathTemplate != null) 'pathTemplate': pathTemplate.trim(),
+      if (includeComicInfo != null) 'includeComicInfo': includeComicInfo,
+    };
+    final data = await execute(
+      r'''
+      mutation SetDownloadPathPolicy($input: SetDownloadPathPolicyInput!) {
+        setDownloadPathPolicy(input: $input) {
+          createSourceFolder
+          createMangaFolder
+          pathTemplate
+          includeComicInfo
+          previewPath
+        }
+      }
+      ''',
+      variables: {'input': input},
+    );
+    final raw = data['setDownloadPathPolicy'] as Map<String, dynamic>?;
+    if (raw == null) {
+      throw Exception('后端未返回 setDownloadPathPolicy 结果');
+    }
+    return (
+      createSourceFolder: raw['createSourceFolder'] as bool? ?? true,
+      createMangaFolder: raw['createMangaFolder'] as bool? ?? true,
+      pathTemplate: raw['pathTemplate'] as String? ?? '',
+      includeComicInfo: raw['includeComicInfo'] as bool? ?? true,
+      previewPath: raw['previewPath'] as String? ?? '',
     );
   }
 
