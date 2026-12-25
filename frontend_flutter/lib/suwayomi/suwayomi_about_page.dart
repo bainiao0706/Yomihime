@@ -10,7 +10,7 @@ import 'package:pica_comic/suwayomi/suwayomi_service.dart';
 import 'package:pica_comic/utils/show_blurred_dialog.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-const String kYomihimeVersion = '1.0.2';
+const String kYomihimeVersion = '1.0.3';
 const String kDefaultYomihimeGithubUrl =
     'https://github.com/bainiao0706/Yomihime';
 const String _kLegacyPlaceholderGithubUrl =
