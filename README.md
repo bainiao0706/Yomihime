@@ -1,3 +1,10 @@
+> [!IMPORTANT]
+> **本仓库已归档并停止更新。**
+>
+> Yomihime 已彻底放弃“桌面前端 + 独立 `Suwayomi-Server` 后端”的前后端分离架构，重构为**完全一体化的纯原生 Windows 桌面应用**并迁移至新仓库：
+>
+> 👉 **请前往新仓库：[https://github.com/bainiao0706/Yomihime-native](https://github.com/bainiao0706/Yomihime-native)**
+
 <div align="center">
 
 <img src="docs/images/icon.png" width="128" alt="Yomihime icon">
@@ -154,6 +161,13 @@ Yomihime 自有代码以 **Apache License 2.0** 发布（见根目录 [LICENSE](
 完整许可文本见仓库根目录及各子目录的 `LICENSE` 文件。
 
 ---
+
+> [!IMPORTANT]
+> **本仓库已归档并停止更新。**
+>
+> Yomihime 已彻底放弃“桌面前端 + 独立 `Suwayomi-Server` 后端”的前后端分离架构，重构为**完全一体化的纯原生 Windows 桌面应用**并迁移至新仓库：
+>
+> 👉 **请前往新仓库：[https://github.com/bainiao0706/Yomihime-native](https://github.com/bainiao0706/Yomihime-native)**
 
 <div align="center">
 <sub>Yomihime —— 在桌面上，好好读漫画。</sub>
